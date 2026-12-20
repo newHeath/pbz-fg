@@ -1,0 +1,4 @@
+# <pass name> <file> [-DNAME=VALUE ...]
+# the text layer: core/text.c fills its cells, this pass draws them over a shown frame
+text text.comp
+text_hdr text.comp -DNG_HDR=1

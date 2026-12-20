@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NG port of ps5-mvfg's native/m3b3/fsr3/fi_mv_scatter_write.comp (Sword), adapted from the AMD FidelityFX SDK.
+// SPDX-License-Identifier: MIT (the licence: shaders/fsr3/README.md). NG's changes: the block at binding 0 in
+// place of push constants (fsr3_block.glsl), every other binding one higher, combined samplers in place of
+// separate textures, the luma pyramid R8 UNORM.
+// Phase 2 Pass 13: Scatter winning 1280x720 motion + nearness into lvl1a/lvl1b with w = 2.0 (marks direct non-hole hit
+// so fi_resolve detects holes directly from gv.w < 1.5 without reading the Keys SSBO at 4K!).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint MW = 1280u, MH = 720u, MN = MW * MH;
+const float INV_S720 = 1.0 / 3.0;
+
+#include "fsr3_block.glsl"
+
+layout(set = 0, binding = 1) uniform sampler2D dmCurr; // 1280x720 g_fsr3_dm[seq % 3]
+layout(std430, set = 0, binding = 2) readonly buffer Keys { uint k[]; } keys;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D lvl1a;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl1b;
+
+void splat_val(uint which, vec2 pos, uint key, vec4 val)
+{
+    ivec2 f = ivec2(floor(pos));
+    for (int j = 0; j < 4; ++j)
+    {
+        ivec2 q = f + ivec2(j & 1, j >> 1);
+        if (q.x < 0 || q.y < 0 || q.x >= int(MW) || q.y >= int(MH))
+            continue;
+        if (keys.k[which * MN + uint(q.y) * MW + uint(q.x)] == key)
+        {
+            if (which == 0u)
+                imageStore(lvl1a, q, val);
+            else
+                imageStore(lvl1b, q, val);
+        }
+    }
+}
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(MW) || o.y >= int(MH))
+        return;
+
+    vec4 dm = texelFetch(dmCurr, o, 0);
+    vec2 mv720 = dm.xy * INV_S720;
+    uint key = floatBitsToUint(max(dm.z, 1e-4));
+    vec4 val = vec4(dm.xy, dm.z, 2.0);
+
+    splat_val(0u, vec2(o) + (1.0 - pc.t) * mv720, key, val);
+    if (pc.dir > 1u)
+        splat_val(1u, vec2(o) + (1.0 - (2.0 / 3.0)) * mv720, key, val);
+}

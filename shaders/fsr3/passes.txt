@@ -1,0 +1,53 @@
+# <pass name> <file> [-DNAME=VALUE ...]
+# FSR3, after ps5-mvfg (Sword): native/m3b3/fsr3/gen_fsr3_spv_h.sh, the same 18 variants in the same order (his pass
+# numbers in the comments), then NG's. core/fsr3.c runs his phase 2 (the passes marked *); the others are built
+# so that every variant of his compiles to PS5 code (of_scd, of_filter and of_warp are his phase 1; resolve_sw and
+# prep_snap his HDR and PSSR-snapshot paths, left to the HDR work)
+luma of_luma.comp
+# 0 *
+down of_downsample.comp
+# 1 *
+scd of_scd.comp
+# 2
+scd_fin of_scd_finalize.comp
+# 3
+search of_search.comp
+# 4 *
+filter of_filter.comp
+# 5
+scale of_scale.comp
+# 6 *
+warp of_warp.comp
+# 7
+of_clear fi_of_clear.comp
+# 8 *
+of_scatter fi_of_scatter.comp
+# 9 *
+of_resolve fi_of_resolve.comp
+# 10 *
+prep fi_mv_prep.comp
+# 11 * (on the game's render thread, core/fsr3.c)
+skeys fi_mv_scatter_keys.comp
+# 12 *
+swrite fi_mv_scatter_write.comp
+# 13 *
+down4 fi_mv_down4.comp
+# 14 *
+resolve fi_resolve.comp -DHW_HDR=1
+# 15 * (SDR, and HDR in the display's own 10-bit format)
+resolve_sw fi_resolve.comp -DHW_HDR=0
+# 16 (HDR unpacked in software)
+prep_snap fi_mv_prep.comp -DFROM_SNAP=1
+# 17 (reads ps5-mvfg's snapshot layout: not used by NG)
+clear fi_mv_prep.comp -DCLEAR_ONLY=1
+# NG *: bit 9's clear of pass 11, at the flip
+up up.comp
+# NG *: mvfg.comp PASS 5, on FSR3's levels
+hud0 hud.comp -DHALF=0
+# NG *: mvfg.comp PASS 7 half 0 with his ARC_HUD (FSR3's HUD check: the minimap, the compass, the elements' holds)
+hud1 hud.comp -DHALF=1
+# NG *: ... half 1 (the elements' votes)
+uimo0 uimotion.comp -DHALF=0
+# NG *: mvfg.comp PASS 13 half 0 (FSR3's UI motion: each tile's state and motion, only with the exact UI masks)
+uimo1 uimotion.comp -DHALF=1
+# NG *: ... half 1 (the lists the resolve reads)

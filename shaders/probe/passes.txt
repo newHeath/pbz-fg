@@ -1,0 +1,7 @@
+# <pass name> <file> [-DNAME=VALUE ...]
+fill fill.comp
+copy copy.comp
+blend blend.comp
+overlay overlay.comp
+overlay_hdr overlay.comp -DNG_HDR=1
+view view.comp

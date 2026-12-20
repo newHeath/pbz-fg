@@ -1,0 +1,4 @@
+# <pass name> <file> [-DNAME=VALUE ...]
+# what is done to each game frame before it is shown and before the generator reads it
+sharpen sharpen.comp
+sharpen_hdr sharpen.comp -DNG_HDR=1

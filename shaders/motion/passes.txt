@@ -1,0 +1,24 @@
+# <pass name> <file> [-DNAME=VALUE ...]
+# MOTION, after ps5-mvfg's method: shaders/common/ng_motion.glsl names the passes and their order
+snap snap.comp
+clear clear.comp
+prep clear.comp -DPREP=1
+keys scatter.comp
+write scatter.comp -DWRITE=1
+down down.comp
+up up.comp
+holes holes.comp
+resolve resolve.comp
+guard_ref guard.comp -DSTEP=0
+guard_mask guard.comp -DSTEP=1
+guard_grow guard.comp -DSTEP=2
+guard_rec guard.comp -DSTEP=3
+guard_apply guard.comp -DSTEP=4
+ui_mask uimask.comp
+ui_hud0 uihud.comp -DHALF=0
+ui_hud1 uihud.comp -DHALF=1
+ui_check uihud.comp -DHALF=2
+ui_motion0 uimotion.comp -DHALF=0
+ui_motion1 uimotion.comp -DHALF=1
+# with 10-bit display buffers (core/hdr.c)
+resolve_hdr resolve.comp -DNG_HDR=1

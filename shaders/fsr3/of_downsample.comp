@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NG port of ps5-mvfg's native/m3b3/fsr3/of_downsample.comp (Sword), adapted from the AMD FidelityFX SDK.
+// SPDX-License-Identifier: MIT (the licence: shaders/fsr3/README.md). NG's changes: the block at binding 0 in
+// place of push constants (fsr3_block.glsl), every other binding one higher, combined samplers in place of
+// separate textures, the luma pyramid R8 UNORM.
+// Pass 1: 2x2 box-filter luma pyramid downsample (R8_UINT -> R8_UINT), 8x8 workgroup (64 threads).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "fsr3_block.glsl"
+
+layout(set = 0, binding = 1) uniform sampler2D srcLuma;
+layout(set = 0, binding = 2, r8) uniform writeonly image2D dstLuma;
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(pc.w) || o.y >= int(pc.h))
+        return;
+
+    ivec2 hi = textureSize(srcLuma, 0) - 1;
+    ivec2 base = o * 2;
+    uint l00 = luma_at(srcLuma, min(base + ivec2(0, 0), hi));
+    uint l10 = luma_at(srcLuma, min(base + ivec2(1, 0), hi));
+    uint l01 = luma_at(srcLuma, min(base + ivec2(0, 1), hi));
+    uint l11 = luma_at(srcLuma, min(base + ivec2(1, 1), hi));
+
+    uint avg = (l00 + l10 + l01 + l11 + 2u) >> 2u;
+    imageStore(dstLuma, o, luma_px(avg));
+}

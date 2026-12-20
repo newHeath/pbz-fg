@@ -1,0 +1,335 @@
+#version 450
+// motion/uimotion.comp - UI motion: how each 32 x 32 tile of B's UI moved since A. Once per game frame, before the
+// resolves, only with the masks of both game frames.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// ps5-mvfg's PASS 12 (Sword, #163; offline on its uimo captures, then on the console - the numbers are theirs). An
+// interaction prompt or a marker drawn over its object moves with the world (within 0.6 px of the world's vectors under
+// it); the HUD stays exactly still. Held, such UI moved in game-frame steps against a world that moves smoothly.
+// Two compiled halves (-DHALF=n), one invocation per tile (120 x 68):
+//   0  B's UI on the tile stayed (STILL), moved with the world (MOVING: a motion that is not zero fits - pixels of B's
+//      mask that A's mask moved by it does not explain, and the other way round, at most 1/8 of B's - and halves
+//      zero's count), or neither (UNSURE: held). Candidates: the world's motion at 5 points of the tile, the tile's
+//      motion of the frame before; with none fitting and the world moving, far points around it (the marker is over
+//      the background behind a wall), the element's own motion from its shape, a local search. The compass and the
+//      minimap are screen-fixed whatever their contents do: never MOVING (the minimap's box by its size, Default
+//      or Large: the HUD check's answer, NG's own). Then the tile's lists are cleared.
+//   1  an UNSURE tile tries its MOVING neighbours' motions (the same element); each MOVING tile enters itself in the
+//      lists of the tiles its pixels land on at the added frames' times, and of those they were on in A.
+// No local arrays: a dynamically indexed one crashed the console's compiler once (ps5-mvfg).
+#extension GL_GOOGLE_include_directive : require
+#define UI_BLOCK_BINDING 0
+#define UI_BUF_BINDING 1
+#define UI_STATE_BINDING 3
+#define UI_BUF_ACCESS
+#include "ng_ui.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 2, std430) readonly buffer NgSnap { uint data[]; } snap;
+
+uint mword(uint base, int y, int wx)
+{
+    return (y >= 0 && y < int(OH) && wx >= 0 && wx < int(MW)) ? uibuf.w[base + uint(y) * MW + uint(wx)] : 0u;
+}
+// the mask bits of pixels x0 .. x0 + 31 of row y (bit i = pixel x0 + i; outside the layer: none)
+uint mrow(uint base, int y, int x0)
+{
+    const int wi = x0 >> 5, s = x0 & 31;
+    const uint lo = mword(base, y, wi);
+    return s == 0 ? lo : (lo >> uint(s)) | (mword(base, y, wi + 1) << uint(32 - s));
+}
+// pixels of B's mask that A's, moved by d, does not explain - and the other way round - over the tile at o and 32 px
+// around it. The count stops at the end of the row where it reaches stop: a caller that only asks whether it is below
+// stop gets the same answer for less work (stop 0xffffffff: the whole count)
+uint misfit(uint bB, uint bA, ivec2 o, vec2 d, uint stop)
+{
+    const ivec2 di = ivec2(round(d));
+    uint n = 0u;
+    for (int y = o.y - 32; y < o.y + 64 && n < stop; y++)
+        for (int wx = (o.x >> 5) - 1; wx <= (o.x >> 5) + 1; wx++)
+            n += uint(bitCount(mword(bB, y, wx) ^ mrow(bA, y - di.y, wx * 32 - di.x)));
+    return n;
+}
+uint window_pop(uint bB, ivec2 o)
+{
+    uint pop = 0u;
+    for (int y = o.y - 32; y < o.y + 64; y++)
+        for (int wx = (o.x >> 5) - 1; wx <= (o.x >> 5) + 1; wx++)
+            pop += uint(bitCount(mword(bB, y, wx)));
+    return pop;
+}
+// the world's motion at layer point q (B's place minus A's, layer px) and how near the surface there is (larger = nearer)
+uint texel_at(vec2 q)
+{
+    const ivec2 r = clamp(ivec2(q * ui.to_render), ivec2(0), ui.render_size - 1);
+    return ui.snapB + uint(r.y * ui.render_size.x + r.x) * 2u;
+}
+vec2 world_at(vec2 q) { return -unpackHalf2x16(snap.data[texel_at(q)]) / ui.to_render; }
+float nearness_at(vec2 q) { return uintBitsToFloat(snap.data[texel_at(q) + 1u]); }
+vec2 world_d(ivec2 o, int k)
+{
+    return world_at(vec2(o) + (k == 5 ? vec2(16.0) : vec2((k & 1) != 0 ? 8.0 : 24.0, (k & 2) != 0 ? 8.0 : 24.0)));
+}
+// the misfit over the tile's own columns and 8 rows above and below (the local search's cheap steps); stop as misfit's
+uint misfit_core(uint bB, uint bA, ivec2 o, vec2 d, uint stop)
+{
+    const ivec2 di = ivec2(round(d));
+    uint n = 0u;
+    for (int y = o.y - 8; y < o.y + 40 && n < stop; y++)
+        n += uint(bitCount(mword(bB, y, o.x >> 5) ^ mrow(bA, y - di.y, o.x - di.x)));
+    return n;
+}
+uint bitpos_sum(uint w)
+{
+    return uint(bitCount(w & 0xaaaaaaaau)) + 2u * uint(bitCount(w & 0xccccccccu)) + 4u * uint(bitCount(w & 0xf0f0f0f0u)) +
+           8u * uint(bitCount(w & 0xff00ff00u)) + 16u * uint(bitCount(w & 0xffff0000u));
+}
+// a small element alone around the tile: its own motion from its shape (centre of B's pixels minus A's)
+bool element_motion(uint bB, uint bA, ivec2 o, ivec2 g, out vec2 d)
+{
+    d = vec2(0.0);
+    const int y0 = o.y - 112, w0 = (o.x >> 5) - 4;
+    int nB = 0, nA = 0, xB = 0, yB = 0, xA = 0, yA = 0;
+    bool edge = false;
+    for (int r = 0; r < 256; r++) {
+        const int y = y0 + r;
+        for (int i = 0; i < 9; i++) {
+            const uint wb = mword(bB, y, w0 + i), wa = mrow(bA, y - g.y, (w0 + i) * 32 - g.x);
+            const uint border = (r < 8 || r >= 248) ? 0xffffffffu : (i == 0 ? 0x000000ffu : (i == 8 ? 0xff000000u : 0u));
+            edge = edge || ((wb | wa) & border) != 0u;
+            const int cb = bitCount(wb), ca = bitCount(wa), px = (w0 + i) * 32;
+            nB += cb;
+            nA += ca;
+            xB += px * cb + int(bitpos_sum(wb));
+            xA += px * ca + int(bitpos_sum(wa));
+            yB += y * cb;
+            yA += y * ca;
+        }
+    }
+    if (edge || nB < 8 || nA < 8 || abs(nB - nA) * 4 > max(nB, nA))
+        return false;
+    d = vec2(float(xB) / float(nB) - float(xA) / float(nA), float(yB) / float(nB) - float(yA) / float(nA)) + vec2(g);
+    return true;
+}
+void consider(uint bB, uint bA, ivec2 o, vec2 d, inout uint best, inout vec2 best_d, inout uint near_m, inout vec2 near_d,
+              inout bool tried)
+{
+    if (length(d) < 1.0)
+        return;
+    tried = true;
+    // a misfit of none so far (zero motion, or a candidate that fits): no count can be below it, and near_d is read
+    // only while nothing fits. Else only a count below near_m changes anything (best <= near_m always)
+    if (best == 0u)
+        return;
+    const uint m = misfit(bB, bA, o, d, near_m);
+    if (m < near_m) {
+        near_m = m;
+        near_d = d;
+    }
+    if (m < best) {
+        best = m;
+        best_d = d;
+    }
+}
+void tl_push(uint list, uint dst, uint t)
+{
+    for (uint k = 0u; k < TL_K; k++)
+        if (atomicCompSwap(uibuf.w[TL_OFF + (list * TN + dst) * TL_K + k], TL_NONE, t) == TL_NONE)
+            return;
+    atomicAdd(uist.w[ST_MO_COUNT + 0u], 1u); // full: those pixels are held
+}
+// every tile that holds a pixel p whose B place floor(p + 0.5 + s) is in the tile at o + s: at most 2 x 2 tiles
+void tl_box(uint list, vec2 o, uint t)
+{
+    const ivec2 a = ivec2(floor((o - 0.5) / 32.0)), b = ivec2(floor((o + 31.5) / 32.0));
+    for (int y = max(a.y, 0); y <= min(b.y, int(TY) - 1); y++)
+        for (int x = max(a.x, 0); x <= min(b.x, int(TX) - 1); x++)
+            tl_push(list, uint(y) * TX + uint(x), t);
+}
+bool fits(uint best, vec2 best_d, uint pop, uint mis0) { return best_d != vec2(0.0) && best <= max(16u, pop / 8u) && best * 2u < mis0; }
+
+void main()
+{
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= TX || g.y >= TY)
+        return;
+    const uint T = g.y * TX + g.x;
+    const ivec2 o = ivec2(g) * 32;
+    const uint bB = ui.maskB, bA = ui.maskA;
+#if HALF == 1
+    if (uist.w[ST_MO] != ui.frame)
+        return;
+    if (T == 0u)
+        uist.w[ST_MO_HAD] = ui.frame; // the next frame's half 0: the states are this frame's
+    uint state = uibuf.w[TM_OFF + 2u * T + 1u];
+    // the neighbour vote: an UNSURE tile moves with the best of its MOVING neighbours' motions if that explains B's
+    // mask well enough (1/4 of its pixels, and better than zero)
+    if (state == TS_UNSURE) {
+        const uint pop = window_pop(bB, o), mis0 = misfit(bB, bA, o, vec2(0.0), 0xffffffffu);
+        uint best = mis0;
+        vec2 best_d = vec2(0.0);
+        for (int k = 0; k < 9; k++) {
+            const ivec2 n = ivec2(g) + ivec2(k % 3 - 1, k / 3 - 1);
+            if (k == 4 || n.x < 0 || n.y < 0 || n.x >= int(TX) || n.y >= int(TY))
+                continue;
+            const uint N = uint(n.y) * TX + uint(n.x);
+            if (uibuf.w[TM_OFF + 2u * N + 1u] != TS_MOVING)
+                continue;
+            const vec2 d = unpackHalf2x16(uibuf.w[TM_OFF + 2u * N]);
+            if (length(d) < 1.0)
+                continue;
+            const uint m = misfit(bB, bA, o, d, best);
+            if (m < best) {
+                best = m;
+                best_d = d;
+            }
+        }
+        if (best_d != vec2(0.0) && best <= max(16u, pop / 4u)) {
+            uibuf.w[TM_OFF + 2u * T] = packHalf2x16(best_d);
+            uibuf.w[TM_OFF + 2u * T + 1u] = TS_MOVING;
+            state = TS_MOVING;
+            atomicAdd(uist.w[ST_MO_COUNT + 1u], 1u);          // moving
+            atomicAdd(uist.w[ST_MO_COUNT + 3u], 0xffffffffu);  // no longer unsure
+            atomicAdd(uist.w[ST_MO_COUNT + 5u], 1u);          // rescued
+        }
+    }
+    if (state != TS_MOVING)
+        return;
+    const vec2 d = unpackHalf2x16(uibuf.w[TM_OFF + 2u * T]);
+    for (uint h = 0u; h < ui.ntimes && h < 2u; h++)
+        tl_box(h, vec2(o) - (1.0 - (h == 0u ? ui.t0 : ui.t1)) * d, T);
+    tl_box(2u, vec2(o) - d, T);
+#else
+    // this tile in the frame before: MOVING then, its motion is a candidate now, and a looser fit keeps it moving
+    const bool had = uist.w[ST_MO_HAD] == ui.frame - 1u && uibuf.w[TM_OFF + 2u * T + 1u] == TS_MOVING;
+    const vec2 had_d = had ? unpackHalf2x16(uibuf.w[TM_OFF + 2u * T]) : vec2(0.0);
+    for (uint k = 0u; k < 3u * TL_K; k++)
+        uibuf.w[TL_OFF + ((k / TL_K) * TN + T) * TL_K + k % TL_K] = TL_NONE;
+    uint state = TS_NONE;
+    vec2 best_d = vec2(0.0);
+    uint core = 0u;
+    for (int y = 0; y < 32; y++)
+        core += uint(bitCount(mword(bB, o.y + y, int(g.x))));
+    if (core >= 8u) {
+        const uint pop = window_pop(bB, o);
+        const uint mis0 = misfit(bB, bA, o, vec2(0.0), 0xffffffffu);
+        uint best = mis0, near_m = 0xffffffffu;
+        vec2 near_d = vec2(0.0);
+        bool tried = false;
+        for (int k = 1; k <= 6; k++) // 6: the frame before's motion (zero if none)
+            consider(bB, bA, o, k == 6 ? had_d : world_d(o, k), best, best_d, near_m, near_d, tried);
+        // the minimap's box is the Large panel's while the HUD check sees that one (NG's own, ng_hud.glsl hud_large:
+        // the same margins around the larger panel)
+        const bool mapLarge = hud_large(ui.frame, uist.w[ST_HUD]);
+        const bool fixed_hud = (o.x + 32 > 1320 && o.x < 2520 && o.y < 170) ||
+                               (mapLarge ? o.x < 950 && o.y + 32 > 1592 : o.x < 720 && o.y + 32 > 1720);
+        bool searched = false;
+        // the search, only where zero motion does not explain B's mask exactly (there it could not change the outcome)
+        if (!fits(best, best_d, pop, mis0) && tried && !fixed_hud && mis0 != 0u) {
+            const uint best0 = best;
+            // the two farthest of 32 points on 4 rings around the tile (the background a marker behind a wall is over)
+            // and the two nearest of the inner 2 rings (a marker on a moving object)
+            float z1 = 3.4e38, z2 = 3.4e38, n1 = -3.4e38, n2 = -3.4e38;
+            vec2 q1 = vec2(-1.0), q2 = vec2(-1.0), p1 = vec2(-1.0), p2 = vec2(-1.0);
+            for (int k = 0; k < 36; k++) {
+                if (k % 9 == 4)
+                    continue;
+                const float r = k < 9 ? 96.0 : (k < 18 ? 256.0 : (k < 27 ? 640.0 : 1280.0));
+                const vec2 q = vec2(o) + 16.0 + vec2(float(k % 3 - 1), float((k % 9) / 3 - 1)) * r;
+                if (q.x < 0.0 || q.y < 0.0 || q.x >= float(OW) || q.y >= float(OH))
+                    continue;
+                const float z = nearness_at(q);
+                if (k < 18 && z > n1) {
+                    n2 = n1;
+                    p2 = p1;
+                    n1 = z;
+                    p1 = q;
+                } else if (k < 18 && z > n2) {
+                    n2 = z;
+                    p2 = q;
+                }
+                if (z < z1) {
+                    z2 = z1;
+                    q2 = q1;
+                    z1 = z;
+                    q1 = q;
+                } else if (z < z2) {
+                    z2 = z;
+                    q2 = q;
+                }
+            }
+            if (q1.x >= 0.0)
+                consider(bB, bA, o, world_at(q1), best, best_d, near_m, near_d, tried);
+            if (q2.x >= 0.0)
+                consider(bB, bA, o, world_at(q2), best, best_d, near_m, near_d, tried);
+            if (p1.x >= 0.0)
+                consider(bB, bA, o, world_at(p1), best, best_d, near_m, near_d, tried);
+            if (p2.x >= 0.0)
+                consider(bB, bA, o, world_at(p2), best, best_d, near_m, near_d, tried);
+            vec2 em;
+            if (!fits(best, best_d, pop, mis0) && element_motion(bB, bA, o, ivec2(round(near_d)), em))
+                consider(bB, bA, o, em, best, best_d, near_m, near_d, tried);
+            if (!fits(best, best_d, pop, mis0) && length(near_d) >= 4.0) {
+                // a local search around the best fit of all: steps of 4, 2, 1 px within a quarter of its length + 4
+                const float R = 0.25 * length(near_d) + 4.0;
+                vec2 base = near_d;
+                uint bm = misfit_core(bB, bA, o, base, 0xffffffffu);
+                for (int s = 4; s >= 1; s >>= 1) {
+                    if (s == 1)
+                        bm = misfit(bB, bA, o, base, 0xffffffffu); // the last step on the full window
+                    for (int it = 0; it < 2; it++) {
+                        vec2 nb = base;
+                        uint nm = bm;
+                        for (int k = 0; k < 9; k++) {
+                            const vec2 d = base + vec2(float(k % 3 - 1), float(k / 3 - 1)) * float(s);
+                            if (k == 4 || length(d - near_d) > R)
+                                continue;
+                            const uint m = s == 1 ? misfit(bB, bA, o, d, nm) : misfit_core(bB, bA, o, d, nm);
+                            if (m < nm) {
+                                nm = m;
+                                nb = d;
+                            }
+                        }
+                        if (nm == bm)
+                            break;
+                        base = nb;
+                        bm = nm;
+                    }
+                }
+                const uint m = misfit(bB, bA, o, base, 0xffffffffu);
+                if (m < best && length(base) >= 1.0) {
+                    best = m;
+                    best_d = base;
+                }
+            }
+            searched = best < best0;
+        }
+        // a motion found by the search must fit within 1/10 of B's pixels, not 1/8: a prompt's text matched itself
+        // 20 px off at 0.114, true fits were at most 0.088
+        if (best_d == vec2(0.0) || fixed_hud)
+            state = TS_STILL;
+        else if (best <= (searched ? pop / 10u : max(16u, pop / 8u)) && best * 2u < mis0)
+            state = TS_MOVING;
+        else if (had && best <= max(16u, pop / 4u)) {
+            state = TS_MOVING; // moving the frame before: the looser fit
+            atomicAdd(uist.w[ST_MO_COUNT + 5u], 1u);
+        } else {
+            state = TS_UNSURE;
+            best_d = vec2(0.0);
+        }
+        atomicAdd(uist.w[ST_MO_COUNT + 2u], 1u);
+        if (state == TS_MOVING)
+            atomicAdd(uist.w[ST_MO_COUNT + 1u], 1u);
+        if (state == TS_MOVING && searched)
+            atomicAdd(uist.w[ST_MO_COUNT + 6u], 1u);
+        else if (state == TS_UNSURE)
+            atomicAdd(uist.w[ST_MO_COUNT + 3u], 1u);
+        else if (!tried && !fixed_hud)
+            atomicAdd(uist.w[ST_MO_COUNT + 4u], 1u); // the world under it moved < 1 px: held
+    }
+    uibuf.w[TM_OFF + 2u * T] = packHalf2x16(best_d);
+    uibuf.w[TM_OFF + 2u * T + 1u] = state;
+    if (T == 0u)
+        uist.w[ST_MO] = ui.frame;
+#endif
+}

@@ -1,0 +1,34 @@
+#version 450
+// motion/down.comp - MOTION, the pyramid going down: each coarser cell is its farthest child that holds something.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A hole is background that B hides, so what fills it should be the background around it: the farthest.
+#extension GL_GOOGLE_include_directive : require
+#include "ng_motion.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, std430) buffer NgField { uint f[]; } field;
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, ng.coarse_size)))
+        return;
+    uint bm = 0u, bw = 0u;
+    float bd = 1e30;
+    for (int j = 0; j < 4; j++) {
+        ivec2 q = o * 2 + ivec2(j & 1, j >> 1);
+        if (any(greaterThanEqual(q, ng.fine_size)))
+            continue;
+        uint i = ng.fine + uint(q.y * ng.fine_size.x + q.x) * 2u;
+        uint w = field.f[i + 1u];
+        if (cell_state(w) != EMPTY && cell_depth(w) < bd) {
+            bd = cell_depth(w);
+            bm = field.f[i];
+            bw = w;
+        }
+    }
+    uint i = ng.coarse + uint(o.y * ng.coarse_size.x + o.x) * 2u;
+    field.f[i] = bm;
+    field.f[i + 1u] = bw;
+}

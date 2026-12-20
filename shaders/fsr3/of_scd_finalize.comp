@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NG port of ps5-mvfg's native/m3b3/fsr3/of_scd_finalize.comp (Sword), adapted from the AMD FidelityFX SDK.
+// SPDX-License-Identifier: MIT (the licence: shaders/fsr3/README.md). NG's changes: the block at binding 0 in
+// place of push constants (fsr3_block.glsl), every other binding one higher, combined samplers in place of
+// separate textures, the luma pyramid R8 UNORM.
+// Pass 2b: Finalize 3x3 Scene Change Detection divergence -> scd.flags bit 0 (sceneChanged).
+// Dispatched as (1, 1, 1) with 16 threads.
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+#include "fsr3_block.glsl"
+
+layout(std430, set = 0, binding = 1) buffer ScdState
+{
+    uint flags;
+    uint history;
+    float last_val;
+    uint pad;
+    float div[9];
+} scd;
+
+void main()
+{
+    if (gl_LocalInvocationID.x != 0u)
+        return;
+
+    float sum = 0.0;
+    for (int i = 0; i < 9; ++i)
+        sum += scd.div[i];
+    float avgDiv = sum / 9.0;
+
+    bool extCut = (pc.flags & 8u) != 0u;
+    bool first = (pc.flags & 16u) != 0u;
+    // AMD FidelityFX SCD threshold (adapted for 64-bin normalized KL divergence)
+    bool sc = first || extCut || (avgDiv > 0.48);
+
+    scd.last_val = avgDiv;
+    scd.history = (scd.history << 1u) | (sc ? 1u : 0u);
+    scd.flags = sc ? 1u : 0u;
+}

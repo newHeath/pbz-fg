@@ -1,0 +1,56 @@
+#version 450
+// probe/overlay.comp - the frame rate counter: "R nnn G nnn T nnn" in a small box, top left.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// R = frames of the game, G = frames NG added, T = frames the display showed, each per second. Drawn into the
+// game's finished frame before it is shown (and so before NG reads it). The dispatch covers the box only:
+// OVERLAY_W x OVERLAY_H texels from ORIGIN, the same numbers as in core/core.c.
+// NG_HDR=1 (passes.txt): the variant for 10-bit display buffers (core/hdr.c).
+#extension GL_GOOGLE_include_directive : require
+#include "ng_frame.glsl"
+#ifndef NG_HDR
+#define NG_HDR 0
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+layout(set = 0, binding = 2, std140) uniform NgOverlay {
+    ivec4 value; // real, generated, total, unused
+} ov;
+
+const int DOT = 6;                   // texels per dot of the font
+const ivec2 ORIGIN = ivec2(64, 64);
+const ivec2 DOTS = ivec2(57, 7);     // 14 characters of 3 dots and a gap, one dot of border
+// 3 x 5 dots, row by row from the top, the top left dot is bit 14: the digits, then R, G, T
+const int GLYPH[13] = int[13](0x7b6f, 0x2c97, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249, 0x7bef, 0x7bcf,
+                              0x6bad, 0x396b, 0x7492);
+
+int glyph(int index)
+{
+    int group = index / 5, k = index % 5;
+    if (k == 0)
+        return GLYPH[10 + group];
+    if (k == 4)
+        return 0;
+    int v = clamp(ov.value[group], 0, 999);
+    if ((k == 1 && v < 100) || (k == 2 && v < 10))
+        return 0;
+    return GLYPH[k == 1 ? v / 100 : k == 2 ? (v / 10) % 10 : v % 10];
+}
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 p = ORIGIN + q;
+    ivec2 dot = q / DOT;
+    if (any(greaterThanEqual(dot, DOTS)) || any(greaterThanEqual(p, ng.render_size)))
+        return;
+    float lit = 0.0;
+    ivec2 c = dot - 1;
+    if (c.x >= 0 && c.y >= 0 && c.y < 5 && c.x % 4 < 3)
+        lit = float((glyph(c.x / 4) >> (14 - (c.y * 3 + c.x % 4))) & 1);
+#if NG_HDR
+    lit *= 166.0 / 255.0; // 10-bit buffers: ps5-mvfg's paper white for the UI, not 10000 nits
+#endif
+    imageStore(dst, p, vec4(lit, lit, lit, 1.0));
+}

@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// fsr3/up.comp - FSR3's pyramid going up: a hole of the finer level takes the farthest valid cell around its parent.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// ps5-mvfg's mvfg.comp PASS 5 (Sword), which FSR3 runs there on its own 1280x720 field (fsr3.inc, groups 6..13).
+// Only the rule FSR3's levels meet is here: the two level-0 rules of PASS 5 (the surface that borders the hole,
+// PR #123 by emoose; the crack inside one surface) run only on MOTION's 2560-wide level 0, and FSR3's levels start at
+// 1280 (level 1). Cells: (motion in 4K px, nearness: larger = nearer, w: 2 scattered, 1 down-sampled, 0.75 filled).
+//
+// build 25 (Sword): the farthest valid cell among the parent and its 8 neighbours, not the parent alone. A hole is
+// background that B hides; right beside a silhouette its parent cell holds only the occluder, so the hole got the
+// occluder's motion and the scene stuck to the character for a frame. The cells around the parent were filled a
+// level earlier and reach across the band to the background.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "fsr3_block.glsl"
+
+layout(set = 0, binding = 1, rgba16f) uniform image2D fine;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D parent;
+
+void main()
+{
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 sz = ivec2(pc.rw, pc.rh); // the live part of this level
+    if (o.x >= sz.x || o.y >= sz.y)
+        return;
+    if (imageLoad(fine, o).w > 0.5)
+        return;
+    const ivec2 psz = (sz + 1) / 2, pc0 = min(o / 2, psz - 1);
+    vec4 best = vec4(0.0);
+    float bd = 1e30;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const ivec2 q = pc0 + ivec2(dx, dy);
+            if (q.x < 0 || q.y < 0 || q.x >= psz.x || q.y >= psz.y)
+                continue;
+            const vec4 v = imageLoad(parent, q);
+            if (v.w > 0.5 && v.z < bd)
+            {
+                bd = v.z;
+                best = v;
+            }
+        }
+    if (best.w > 0.5)
+        imageStore(fine, o, vec4(best.xyz, 0.75)); /* filled, not one of the scatter's texels */
+}

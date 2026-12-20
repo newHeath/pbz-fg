@@ -1,0 +1,29 @@
+#version 450
+// motion/snap.comp - MOTION: the game's motion and depth images copied while they are sure to hold them.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The game's motion image holds motion only while its upscaler reads it; later in the frame the game uses that
+// memory for other things. So this pass runs in the game's own command stream right after the upscaler (see
+// core/motion.c), not at the flip. A motion that is not a number becomes the game's own "no vector" mark
+// (-10000, -10000: what it writes for the sky), so nothing later meets one.
+#extension GL_GOOGLE_include_directive : require
+#include "ng_motion.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D motion;
+layout(set = 0, binding = 2) uniform sampler2D depth;
+layout(set = 0, binding = 3, std430) writeonly buffer NgSnap { uint data[]; } snap;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ng.render_size)))
+        return;
+    vec2 m = texelFetch(motion, p, 0).xy;
+    if (any(isnan(m)) || any(isinf(m)))
+        m = vec2(-10000.0);
+    ivec2 q = ivec2((vec2(p) + 0.5) / vec2(ng.render_size) * vec2(textureSize(depth, 0)));
+    uint i = ng.cur + uint(p.y * ng.render_size.x + p.x) * 2u;
+    snap.data[i] = packHalf2x16(m);
+    snap.data[i + 1u] = floatBitsToUint(texelFetch(depth, q, 0).x);
+}

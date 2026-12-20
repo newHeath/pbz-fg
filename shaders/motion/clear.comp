@@ -1,0 +1,47 @@
+#version 450
+// motion/clear.comp - MOTION: the keys and the field's level 0 emptied before the scatter. Built twice: the clear, and
+// (PREP) the prep of a game frame's first added frame, which also dilates B's motion for all of that frame's scatters.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The dilation (ps5-mvfg's pass 1): each of B's texels takes the motion and depth of the nearest of its 3x3
+// neighbours (the upscaled frame's edges are a texel wider than the render image's, so a thing's motion has to reach a
+// little past its own texels). It does not depend on the added frame's time, so it is made once per game frame, into
+// the dilated copy (two words a texel, as the snapshot's: the motion, then the depth as the scatter takes it, never
+// below 0), and keys and write (scatter.comp) of every added frame read their texel of it.
+#extension GL_GOOGLE_include_directive : require
+#include "ng_motion.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, std430) writeonly buffer NgKeys { uint k[]; } keys;
+layout(set = 0, binding = 2, std430) writeonly buffer NgField { uint f[]; } field;
+#ifdef PREP
+layout(set = 0, binding = 3, std430) readonly buffer NgSnap { uint data[]; } snap;
+layout(set = 0, binding = 4, std430) writeonly buffer NgDil { uint d[]; } dil;
+#endif
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ng.render_size)))
+        return;
+    uint i = uint(p.y * ng.render_size.x + p.x);
+#ifdef PREP
+    float bd = -1.0;
+    uint bm = 0u;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), ng.render_size - 1);
+            uint j = ng.cur + uint(q.y * ng.render_size.x + q.x) * 2u;
+            float d = uintBitsToFloat(snap.data[j + 1u]);
+            if (d > bd) {
+                bd = d;
+                bm = snap.data[j];
+            }
+        }
+    dil.d[i * 2u] = bm;
+    dil.d[i * 2u + 1u] = floatBitsToUint(max(bd, 0.0));
+#endif
+    keys.k[i] = 0u;
+    field.f[i * 2u] = 0u;
+    field.f[i * 2u + 1u] = 0u;
+}

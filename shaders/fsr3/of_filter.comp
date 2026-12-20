@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NG port of ps5-mvfg's native/m3b3/fsr3/of_filter.comp (Sword), adapted from the AMD FidelityFX SDK.
+// SPDX-License-Identifier: MIT (the licence: shaders/fsr3/README.md). NG's changes: the block at binding 0 in
+// place of push constants (fsr3_block.glsl), every other binding one higher, combined samplers in place of
+// separate textures, the luma pyramid R8 UNORM.
+// Pass 4: AMD FidelityFX Optical Flow v5 3x3 Vector Median Spatial Filter.
+// Ported from AMD FidelityFX SDK ffx_opticalflow_filter_optical_flow_v5.h (MIT).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "fsr3_block.glsl"
+
+layout(set = 0, binding = 1) uniform sampler2D srcFlow;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D dstFlow;
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(pc.w) || o.y >= int(pc.h))
+        return;
+
+    ivec2 hi = textureSize(srcFlow, 0) - 1;
+    vec2 tmpMV[9];
+    int idx = 0;
+    for (int xx = -1; xx <= 1; ++xx)
+    {
+        for (int yy = -1; yy <= 1; ++yy)
+        {
+            tmpMV[idx] = texelFetch(srcFlow, clamp(o + ivec2(xx, yy), ivec2(0), hi), 0).xy;
+            idx++;
+        }
+    }
+
+    float bestDist = 1e30;
+    int bestIdx = 4;
+    for (int i = 0; i < 9; ++i)
+    {
+        float dist = 0.0;
+        for (int j = 0; j < 9; ++j)
+        {
+            vec2 delta = tmpMV[i] - tmpMV[j];
+            dist += dot(delta, delta);
+        }
+        if (dist < bestDist)
+        {
+            bestDist = dist;
+            bestIdx = i;
+        }
+    }
+
+    imageStore(dstFlow, o, vec4(tmpMV[bestIdx], 0.0, 0.0));
+}

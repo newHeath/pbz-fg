@@ -1,0 +1,40 @@
+#version 450
+// motion/uimask.comp - the game's UI layer (the newer game frame's) -> one bit a pixel, into B's mask slot.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// ps5-mvfg's mask pass (Sword, #138; its mvfg.comp PASS 11). One invocation per 32 pixels of a row: one mask word per
+// plane, no atomics, nothing to clear. Plane 0: any UI (alpha above half a step); plane 1: opaque UI (alpha 250 or
+// more), which the self-check reads. And the layer's colour at the self-check's grid points (64 x 64, 60 px apart from
+// x 30, 33 px apart from y 16). core/ui.c reads the layer only when its descriptor says 3840 x 2160 and the loader
+// found the image mapped: a GPU read of memory that is not there is far worse than no masks.
+#extension GL_GOOGLE_include_directive : require
+#define UI_BLOCK_BINDING 0
+#define UI_BUF_BINDING 2
+#define UI_BUF_ACCESS
+#include "ng_ui.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D layer; // the game's UI layer through its own descriptor words
+
+void main()
+{
+    const uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= MW || g.y >= OH)
+        return;
+    uint bits = 0u, opaque = 0u;
+    for (uint i = 0u; i < 32u; i++) {
+        const float a = texelFetch(layer, ivec2(int(g.x * 32u + i), int(g.y)), 0).a;
+        if (a > 0.5 / 255.0)
+            bits |= 1u << i;
+        if (a >= 250.0 / 255.0)
+            opaque |= 1u << i;
+    }
+    uibuf.w[ui.maskB + g.y * MW + g.x] = bits;
+    uibuf.w[ui.maskB + MN + g.y * MW + g.x] = opaque;
+    // the self-check's grid points in this run of 32 (at most one: they are 60 px apart)
+    if (g.y >= 16u && (g.y - 16u) % 33u == 0u && (g.y - 16u) / 33u < 64u) {
+        const uint x0 = g.x * 32u, c = x0 >= 30u ? (x0 - 30u + 59u) / 60u : 0u, cx = 30u + 60u * c;
+        if (c < 64u && cx < x0 + 32u)
+            uibuf.w[ui.sampB + ((g.y - 16u) / 33u) * 64u + c] = packUnorm4x8(texelFetch(layer, ivec2(int(cx), int(g.y)), 0));
+    }
+}

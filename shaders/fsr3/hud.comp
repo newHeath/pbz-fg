@@ -1,0 +1,246 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// fsr3/hud.comp - FSR3's HUD check: is the minimap / the compass on screen, which of the other HUD elements are, for
+// FSR3's resolve (fi_resolve.comp: tags 3, 4..8, 15 and STATS_TAG). Once per game frame with added frames, before the
+// resolves (core/fsr3.c: half 0 at the end of the first group, half 1 at the end of the second).
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// ps5-mvfg's mvfg.comp PASS 7 halves 0 and 1 (Sword and contributors; the places and numbers are theirs, measured on
+// the console) as his FSR3 runs them: with the bit ARC_HUD (#153, Arctco), which only his FSR3 sets. Its rules over
+// MOTION's pass 7: the HUD tests on 10-bit frames read through a PQ -> SDR remap (hud_rgb), the phone box needs 40 / 16
+// votes and is held 12 game frames, and a hold starts only while the middle of the screen moves; with it, a sixth
+// grid for the vehicle stats panel (#145, Aznracer). Compiled twice (-DHALF=n), as his half_:
+//   0  one invocation: the elements' hold counters from the last frame's votes, the votes cleared; then (unless the
+//      setting hud is 1: always) the minimap - 12 of 16 points inside its panel carry the game's UI mark in A and B -
+//      and the compass - its centre marker, a dark ring with a flat grey fill, in A or B -> tags 3: (seq << 5) | bits.
+//      NG's own, with hud 1 too: the minimap's size - 12 of 16 points in the part only the Large panel (the game's
+//      Settings > UI > Minimap Size) covers carry the mark as well, and at most 2 of 8 points beside and above it do
+//      -> bit 2 (HUD_LARGE; the points and the rule are MOTION's, shaders/common/ng_hud.glsl hud_large_seen: keep
+//      them the same). With 10-bit frames (no mark) by the same points, and the panel's own 16, of the UI layer's
+//      "any UI" mask of the newer game frame, in a frame that has it (pc.ui's UI_MASK_B); a frame without it casts no
+//      vote and the last one stays, HUD_HOLD of its game frames at most (tags LARGE_TAG; MOTION's rule too: ng_hud.glsl
+//      hud_large_hold). With no UI layer in use nothing tells the sizes apart there: Default
+//   1  the elements' votes (money, status bars, vehicle popup, phone, notification, the stats panel): their still
+//      edges, FG_HUD_GROUPS work groups, one grid point an invocation. With the Large panel (half 0's answer of this
+//      frame) the vehicle popup's box is 128 higher: the popup sits on top of the panel (NG's own)
+// Not ported: his travel cue (FSR3's resolve does not read it, and FSR3 keeps no snapshot of the game's motion) and his
+// minimap rim tests, which only his software-unpacked 10-bit path reads (hdr()); NG reads 10-bit frames through the
+// hardware's 2_10_10_10 format, his hardware path, where the mark tests run as with 8-bit frames: the 10-bit frames'
+// alpha is 3 everywhere (read as 255), so there the minimap counts as up and every still edge carries the mark.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "fsr3_block.glsl"
+
+layout(set = 0, binding = 1) uniform sampler2D frameA; // the older game frame (as the resolve's)
+layout(set = 0, binding = 2) uniform sampler2D frameB; // the newer
+layout(std430, set = 0, binding = 3) buffer Tags { uint tag[]; } tags; // the resolve's tags (core/fsr3.c tags_at)
+#if HALF == 0
+// core/ui.c's buffer of the game's UI layer's masks (shaders/common/ng_ui.glsl: 1 bit a 4K pixel, plane 0 of a slot
+// "any UI"), read only with pc.ui's UI_MASK_B: then pc.mask_b is where the newer game frame's planes start, in words,
+// and its mask pass ran first in this frame. Without it core/fsr3.c binds its 256 bytes of zeros
+layout(std430, set = 0, binding = 4) readonly buffer Masks { uint w[]; } masks;
+const uint UI_MASK_B = 2048u; // core/ui.c, shaders/common/ng_hud.glsl
+const uint LARGE_TAG = 232u;  // NG's own: the Large panel's hold counter (the tags after the MV-corruption counters)
+#endif
+
+// the resolve's flags (core/fsr3.c F_*)
+const uint F_HUD = 4u, F_HUD_EXTRA = 32u, F_HUD_ALWAYS = 64u, F_10BIT = 128u;
+const uint STATS_TAG = 227u; // fi_resolve.comp STATS_TAG
+const uint HUD_MAP = 1u, HUD_COMPASS = 2u, HUD_LARGE = 4u, HUD_SHIFT = 5u, HUD_SEQ = 0x07ffffffu;
+const uint HUD_ELEMENTS = 5u;
+const uint FG_HUD_GROUPS = 128u; // half 1's work groups (core/fsr3.c HUD_GROUPS: keep the two equal)
+const uint HUD_HOLD = 60u;       // game frames an element stays up after its last votes
+const uint HUD_HOLD_PHONE = 12u;
+const uint HUD_SIZE_HOLD = 600u; // the Large panel's size with 10-bit frames, without a vote (MOTION's: ng_hud.glsl)
+const float UI_A = 215.0; // the alpha from which a pixel carries the game's UI mark
+
+float mx3(vec3 v) { return max(v.r, max(v.g, v.b)); }
+vec4 fetch(sampler2D s, ivec2 q) { return texelFetch(s, q, 0) * 255.0; }
+// a frame's colour as the HUD tests read it: with 10-bit frames the PQ curve (0..255, where SDR's 203-nit white is
+// about 148) taken back to SDR's 0..255, so that the HUD's edges meet the same thresholds as with 8-bit frames
+vec3 hud_rgb(sampler2D s, ivec2 q)
+{
+    const vec3 v = fetch(s, q).rgb;
+    if ((pc.flags & F_10BIT) == 0u)
+        return v;
+    const vec3 p = pow(clamp(v * (1.0 / 255.0), vec3(0.0), vec3(1.0)), vec3(0.0126833135));
+    const vec3 lin = pow(max(p - vec3(0.8359375), vec3(0.0)) / max(vec3(18.8515625) - vec3(18.6875) * p, vec3(1e-6)),
+                         vec3(6.2773946));
+    return pow(clamp(lin * (10000.0 / 203.0), vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)) * 255.0;
+}
+
+// votes needed for element e: the status bars are a thin bar (4..11 / 1..2 votes with it up), the phone's frosted
+// panel many (165..205 with it up)
+bool votes_up(uint e, uint nv, uint nh)
+{
+    if (e == 1u)
+        return nv >= 4u && nh >= 1u;
+    if (e == 3u)
+        return nv >= 40u && nh >= 16u;
+    return nv >= 6u && nh >= 3u;
+}
+
+#if HALF == 0
+const ivec2 DIRS[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1), ivec2(0, -1));
+const ivec2 FILL[4] = ivec2[4](ivec2(1908, 70), ivec2(1932, 70), ivec2(1920, 84), ivec2(1920, 56));
+// the compass's centre marker: each of four radii crosses something black, the fill is one flat grey clearly brighter
+bool compass_in(sampler2D s)
+{
+    float rmax = 0.0, flo = 1e9, fhi = 0.0;
+    for (int d = 0; d < 4; d++) {
+        float dark = 1e9;
+        for (int i = 15; i <= 20; i++)
+            dark = min(dark, mx3(hud_rgb(s, ivec2(1920, 70) + DIRS[d] * i)));
+        rmax = max(rmax, dark);
+        const vec3 f = hud_rgb(s, FILL[d]);
+        flo = min(flo, min(f.r, min(f.g, f.b)));
+        fhi = max(fhi, mx3(f));
+    }
+    return rmax < 12.0 && flo > rmax + 25.0 && fhi - flo < 12.0;
+}
+
+// a point of the size's vote: with 8-bit frames the game's UI mark in A and in B; with 10-bit frames (no mark) the
+// newer game frame's "any UI" mask (a translucent panel is in it), asked only with UI_MASK_B
+bool voted_at(ivec2 q)
+{
+    if ((pc.flags & F_10BIT) != 0u)
+        return ((masks.w[pc.mask_b + uint(q.y) * (3840u / 32u) + uint(q.x >> 5)] >> uint(q.x & 31)) & 1u) != 0u;
+    return fetch(frameA, q).a >= UI_A && fetch(frameB, q).a >= UI_A;
+}
+#endif
+
+void main()
+{
+#if HALF == 0
+    if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u)
+        return;
+    // the hold counters (tags 15, six bits an element) from the last frame's votes, before they go. A hold starts only
+    // while the middle of the screen moves (4 of 24 points changed): standing still over a textured scene, its still
+    // edges would hold empty boxes
+    uint moved = 0u;
+    for (int gy = 0; gy < 4; gy++)
+        for (int gx = 0; gx < 6; gx++) {
+            const ivec2 sp = ivec2(768 + gx * 460, 540 + gy * 360);
+            moved += mx3(abs(hud_rgb(frameA, sp) - hud_rgb(frameB, sp))) >= 6.0 ? 1u : 0u;
+        }
+    const bool moving = moved >= 4u;
+    uint hold = 0u;
+    for (uint e = 0u; e < HUD_ELEMENTS; e++) {
+        const uint c = (tags.tag[15] >> (6u * e)) & 63u, v = tags.tag[4u + e];
+        const uint most = e == 3u ? HUD_HOLD_PHONE : HUD_HOLD;
+        const uint n = moving && votes_up(e, v & 0xffffu, v >> 16) ? most : (c > 0u ? c - 1u : 0u);
+        hold |= n << (6u * e);
+    }
+    tags.tag[15] = hold;
+    for (uint i = 4u; i < 9u; i++) // 4..8 the votes (9 to 11: the motion vectors' counts, kept)
+        tags.tag[i] = 0u;
+    tags.tag[STATS_TAG] = 0u;
+    // the minimap: its panel carries the mark (99.3 % of it at 255); the rim tests alone fired on textured ground
+    uint inside = 0u;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            const ivec2 q = ivec2(150 + 140 * i, 1830 + 65 * j);
+            inside += fetch(frameA, q).a >= UI_A && fetch(frameB, q).a >= UI_A ? 1u : 0u;
+        }
+    // NG's own: the panel's size. The part only the Large panel covers carries the mark (right of everything a Default
+    // panel shows: its rim's blips reach x 703, the vehicle popup x 675), and the points beside and above the Large
+    // panel do not: an overexposed sky or ground carries the full mark over the whole corner. With 10-bit frames
+    // (their alpha reads as 255 everywhere) the points by the newer frame's UI mask (voted_at), the panel's own 16
+    // too (insideP: `inside` is full there whatever is on screen), and only in a frame that has the mask (voted)
+    const bool ten = (pc.flags & F_10BIT) != 0u;
+    const bool voted = !ten || (pc.ui & UI_MASK_B) != 0u;
+    uint insideP = ten ? 0u : inside, insideL = 0u, outside = 0u;
+    if (voted) {
+        if (ten)
+            for (int k = 0; k < 16; k++)
+                insideP += voted_at(ivec2(150 + 140 * (k & 3), 1830 + 65 * (k >> 2))) ? 1u : 0u;
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++) {
+                const ivec2 q = ivec2(740 + 40 * i, 1680 + 125 * j);
+                insideL += voted_at(q) ? 1u : 0u;
+            }
+        for (int j = 0; j < 4; j++) {
+            const ivec2 q0 = ivec2(990, 1700 + 125 * j), q1 = ivec2(740 + 60 * j, 1570);
+            outside += voted_at(q0) ? 1u : 0u;
+            outside += voted_at(q1) ? 1u : 0u;
+        }
+    }
+    // The vote's answer, kept in LARGE_TAG as a counter (Large while it is not 0). A frame that votes sets or clears
+    // it: with 8-bit frames every frame does, and the answer is the frame's own, as before. With 10-bit frames one
+    // without the masks (the game did not call its upscaler, the layer was dropped) cannot vote, and those are frames
+    // the size is needed in: the last vote stays for HUD_HOLD of this half's game frames at most. Each game frame it
+    // runs in without a vote takes one off the counter (a second run in the same game frame, this half's last answer
+    // in tags 3 being that frame's, takes none). The game frames it did not run in are not counted (FSR3 added no
+    // frames: a pause, a debug capture's read-out): the layer is dropped over such a time, so the frames right after
+    // it are the ones without masks, and the size stays for them (MOTION's rule and its console captures:
+    // ng_hud.glsl hud_large_hold; before, the Default panel's place in those frames)
+    const bool same = (tags.tag[3] >> HUD_SHIFT) == (pc.seq & HUD_SEQ);
+    const uint was = tags.tag[LARGE_TAG];
+    // (with 10-bit frames only a clear answer is a vote, MOTION's hud_size_voted: the Large panel, or the Default one
+    // with at most 4 of the 16 Large points; anything else leaves the last answer as a frame without masks does)
+    const bool isLarge = insideP >= 12u && insideL >= 12u && outside <= 2u;
+    const bool clear = voted && (!ten || isLarge || (insideP >= 12u && insideL <= 4u));
+    const uint left = clear ? (isLarge ? (ten ? HUD_SIZE_HOLD : HUD_HOLD) + 1u : 0u)
+                            : (same ? was : was > 1u ? was - 1u : 0u);
+    tags.tag[LARGE_TAG] = left;
+    const bool large = left != 0u;
+    if ((pc.flags & F_HUD_ALWAYS) != 0u) { // the setting hud 1: the minimap and the compass count as up
+        tags.tag[3] = (pc.seq << HUD_SHIFT) | HUD_MAP | HUD_COMPASS | (large ? HUD_LARGE : 0u);
+        return;
+    }
+    const bool map = inside >= 12u;
+    const bool compass = compass_in(frameA) || compass_in(frameB);
+    tags.tag[3] = (pc.seq << HUD_SHIFT) | (map ? HUD_MAP : 0u) | (compass ? HUD_COMPASS : 0u) | (large ? HUD_LARGE : 0u);
+#else
+    if ((pc.flags & F_HUD_EXTRA) == 0u)
+        return;
+    // a point votes when it is the same in A and B, so is a point 4 px beside (or below) it, the two clearly differ,
+    // and one of them carries the mark in both frames: a still edge of the HUD (the scene has none while the camera
+    // moves). The same edge under a screen-wide tint (a damage flash) counts too. The boxes (x0, y0, x1, y1, x1 and
+    // y1 not in it): the money's votes in its own, smaller box (it is held in a larger one), the status bars, the
+    // vehicle popup, the phone, the mid-right notification, and the upper part of the vehicle stats panel (its votes
+    // in STATS_TAG, read by the resolve, no hold). A constant stride: his driver did not give the shader its group
+    // count (a stride of 0 hung the GPU)
+    const ivec4 BOXES[6] = ivec4[6](ivec4(3495, 48, 3785, 205), ivec4(60, 45, 540, 215), ivec4(60, 1515, 675, 1755),
+                                    ivec4(2990, 1560, 3780, 2112), ivec4(3150, 760, 3800, 1060),
+                                    ivec4(2900, 1060, 3840, 1560));
+    const uint stride = FG_HUD_GROUPS * 64u;
+    uint i = gl_GlobalInvocationID.y * (FG_HUD_GROUPS * 8u) + gl_GlobalInvocationID.x;
+    uint base = 0u;
+    // NG's own: with the Large panel (half 0's answer of this frame) the popup sits 128 higher, on top of that panel
+    const bool large = (tags.tag[3] >> HUD_SHIFT) == (pc.seq & HUD_SEQ) && (tags.tag[3] & HUD_LARGE) != 0u;
+    for (int e = 0; e < 6; e++) {
+        const ivec4 b = e == 2 && large ? ivec4(60, 1387, 675, 1627) : BOXES[e];
+        // the grid: x from b.x + 4 while below b.z - 8 in steps of 12, y from b.y + 4 while below b.w - 8 in steps of 10
+        const uint nx = uint(max((b.z - b.x - 12 + 11) / 12, 0)), ny = uint(max((b.w - b.y - 12 + 9) / 10, 0));
+        for (; i < base + nx * ny; i += stride) {
+            const uint j = i - base;
+            const ivec2 q0 = ivec2(b.x + 4 + 12 * int(j % nx), b.y + 4 + 10 * int(j / nx));
+            const vec4 A0 = fetch(frameA, q0), B0 = fetch(frameB, q0);
+            const vec3 a0 = hud_rgb(frameA, q0), b0 = hud_rgb(frameB, q0);
+            const float d0 = mx3(abs(a0 - b0));
+            if (d0 >= 40.0)
+                continue;
+            uint nv = 0u, nh = 0u;
+            for (int k = 0; k < 2; k++) {
+                const ivec2 q = q0 + (k == 0 ? ivec2(4, 0) : ivec2(0, 4));
+                const vec4 A1 = fetch(frameA, q), B1 = fetch(frameB, q);
+                const vec3 a1 = hud_rgb(frameA, q), b1 = hud_rgb(frameB, q);
+                const vec3 c = abs(b0 - b1), s = abs((a0 - a1) - (b0 - b1));
+                const bool still = d0 < 8.0 && mx3(abs(a1 - b1)) < 8.0;
+                const bool tinted = mx3(s) < 10.0;
+                const bool mark = (A0.a >= UI_A && B0.a >= UI_A) || (A1.a >= UI_A && B1.a >= UI_A);
+                if (mark && (still || tinted) && mx3(c) > 40.0) {
+                    if (k == 0)
+                        nv++;
+                    else
+                        nh++;
+                }
+            }
+            if (nv != 0u || nh != 0u) // horizontal in the low 16 bits, vertical in the high
+                atomicAdd(tags.tag[e < 5 ? 4 + e : int(STATS_TAG)], nv | (nh << 16));
+        }
+        base += nx * ny;
+    }
+#endif
+}

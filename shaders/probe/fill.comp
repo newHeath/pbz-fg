@@ -1,0 +1,22 @@
+#version 450
+// probe/fill.comp - the first shader the GPU layer runs: a known pattern, no inputs.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Used to prove, step by step: a shader compiled on the PC loads on the console, a dispatch runs, the per-frame
+// block arrives (the pattern depends on render_size and phase), and the result reaches the screen.
+#extension GL_GOOGLE_include_directive : require
+#include "ng_frame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ng.render_size)))
+        return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(ng.render_size);
+    // 8x8 checker, a horizontal and a vertical ramp, and the phase in the blue channel
+    float checker = float(((p.x >> 6) ^ (p.y >> 6)) & 1);
+    imageStore(dst, p, vec4(uv.x, uv.y, ng.phase, 1.0) * (0.5 + 0.5 * checker));
+}

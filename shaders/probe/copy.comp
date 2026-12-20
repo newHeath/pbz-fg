@@ -1,0 +1,21 @@
+#version 450
+// probe/copy.comp - one image into another of the same size and format, texel for texel.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Milestone M2b: the game's finished frame goes into one of NG's own scan-out buffers. Both are described to the
+// GPU as plain rows of 8-bit texels over the same number of bytes, so the copy is exact whatever layout the
+// bytes really have. render_size is the size in that description.
+#extension GL_GOOGLE_include_directive : require
+#include "ng_frame.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, rgba8) uniform readonly image2D src;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D dst;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ng.render_size)))
+        return;
+    imageStore(dst, p, imageLoad(src, p));
+}

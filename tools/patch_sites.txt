@@ -1,0 +1,2 @@
+# lines of games/gta6/patches_gen.c whose shipped bytes are not known: hex offset, decimal length, patch
+# (read them from the running game, then tools/gen_stock.py). Written by tools/gen_patches.py.

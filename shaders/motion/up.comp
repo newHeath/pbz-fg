@@ -1,0 +1,121 @@
+#version 450
+// motion/up.comp - MOTION, the pyramid going up: an empty cell of the finer level takes motion from around it.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Three rules, in this order (each found on the console by ps5-mvfg's authors; the reasons are theirs):
+//   1. level 0 only: the surface that borders the hole. A hole beside a moving character is background B cannot
+//      see, and its motion is that of the background right next to it, not of the farthest thing around (the sky
+//      past his head moves faster in a turn). The first scattered cell in each of 8 directions, out to 64: if some
+//      are clearly farther than the nearest of them, the hole is uncovered background and takes the nearest of
+//      those farther ones; if all are about as far, it is a crack inside one surface and takes the closest.
+//   2. level 0 only: a hole whose own coarser cell holds a scattered texel is a crack one texel wide inside a
+//      surface (between two splats, between hair strands): that surface's motion.
+//   3. else the farthest among the coarser cell and its 8 neighbours. Right beside a silhouette the coarser cell
+//      itself holds only the thing in front; the cells around it reach across to the background.
+// A cell filled here is marked FILLED, not SCATTERED, so that one filled at the same moment by another invocation
+// never decides for its neighbour.
+#extension GL_GOOGLE_include_directive : require
+#include "ng_motion.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, std430) buffer NgField { uint f[]; } field;
+
+// Rule 1 reaches 64 cells of level 0 in each direction, and only scattered cells answer it. Level 6 (ng.reach) has a
+// cell for each 64 x 64 of them, scattered when any of its texels is (the pyramid going down took the farthest of
+// those: a depth image's values, 0..1, all pass its test; and the levels filled since only mark empty cells FILLED).
+// With none of the 3 x 3 around o scattered, rule 1 can find nothing: it is not walked (a sky, every texel of it a
+// hole far from anything scattered, read 96 cells each)
+bool scattered_near(ivec2 o)
+{
+    const ivec2 n = (ng.render_size + 63) / 64, c = o >> 6; // level 6's size: halved six times, rounded up
+    bool any_ = false;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            const ivec2 q = c + ivec2(dx, dy);
+            if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, n)))
+                any_ = any_ || cell_state(field.f[ng.reach + uint(q.y * n.x + q.x) * 2u + 1u]) == SCATTERED;
+        }
+    return any_;
+}
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, ng.fine_size)))
+        return;
+    const uint at = ng.fine + uint(o.y * ng.fine_size.x + o.x) * 2u;
+    if (cell_state(field.f[at + 1u]) != EMPTY)
+        return;
+    const bool level0 = (ng.flags & FLAG_LEVEL0) != 0u;
+    if (level0 && scattered_near(o)) {
+        const int OFFS[12] = int[12](1, 2, 3, 4, 6, 8, 11, 16, 22, 32, 45, 64);
+        uint hit_m[8];
+        float hit_d[8], hit_z[8];
+        int hit_far[8];
+        float zmin = 1e30;
+        int n = 0;
+        for (int k = 0; k < 8; k++) {
+            ivec2 dir = ivec2(k == 0 || k == 4 || k == 5 ? 1 : (k == 1 || k == 6 || k == 7 ? -1 : 0),
+                              k == 2 || k == 4 || k == 6 ? 1 : (k == 3 || k == 5 || k == 7 ? -1 : 0));
+            for (int s = 0; s < 12; s++) {
+                ivec2 q = o + dir * OFFS[s];
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ng.fine_size)))
+                    break;
+                uint i = ng.fine + uint(q.y * ng.fine_size.x + q.x) * 2u;
+                uint w = field.f[i + 1u];
+                if (cell_state(w) == SCATTERED) {
+                    hit_m[n] = field.f[i];
+                    hit_d[n] = cell_depth(w);
+                    hit_z[n] = metres(hit_d[n]);
+                    hit_far[n] = OFFS[s];
+                    zmin = min(zmin, hit_z[n]);
+                    n++;
+                    break;
+                }
+            }
+        }
+        if (n > 0) {
+            int pick = -1;
+            for (int i = 0; i < n; i++) // the nearest of the clearly farther ones
+                if (hit_z[i] > zmin * 1.15 + 0.2 && (pick < 0 || hit_z[i] < hit_z[pick]))
+                    pick = i;
+            if (pick < 0)
+                for (int i = 0; i < n; i++) // one surface all round: the closest
+                    if (pick < 0 || hit_far[i] < hit_far[pick])
+                        pick = i;
+            field.f[at] = hit_m[pick];
+            field.f[at + 1u] = cell_word(hit_d[pick], FILLED);
+            return;
+        }
+    }
+    const ivec2 pc0 = min(o / 2, ng.coarse_size - 1);
+    if (level0) {
+        uint i = ng.coarse + uint(pc0.y * ng.coarse_size.x + pc0.x) * 2u;
+        uint w = field.f[i + 1u];
+        if (cell_state(w) == SCATTERED) {
+            field.f[at] = field.f[i];
+            field.f[at + 1u] = cell_word(cell_depth(w), FILLED);
+            return;
+        }
+    }
+    uint bm = 0u;
+    float bd = 1e30;
+    bool found = false;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = pc0 + ivec2(dx, dy);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ng.coarse_size)))
+                continue;
+            uint i = ng.coarse + uint(q.y * ng.coarse_size.x + q.x) * 2u;
+            uint w = field.f[i + 1u];
+            if (cell_state(w) != EMPTY && cell_depth(w) < bd) {
+                bd = cell_depth(w);
+                bm = field.f[i];
+                found = true;
+            }
+        }
+    if (found) {
+        field.f[at] = bm;
+        field.f[at + 1u] = cell_word(bd, FILLED);
+    }
+}

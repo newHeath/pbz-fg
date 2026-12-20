@@ -1,0 +1,45 @@
+#version 450
+// motion/scatter.comp - MOTION: B's texels to their place at time t. Built twice: the keys, then (WRITE) the motion.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// A texel of B with motion m is at o + (1 - t) * m at time t; it covers the four cells around that place. Several
+// texels can land on one cell: the nearest must win. A shader cannot compare and store at once, so the first run
+// only raises each cell's key to the largest depth that lands there (atomicMax), and the second run stores the
+// motion of the texels whose key is the one that stayed.
+// Each texel's motion and depth are those of the nearest of its 3x3 neighbours: the dilated copy, made once per game
+// frame by the prep (clear.comp, PREP).
+#extension GL_GOOGLE_include_directive : require
+#include "ng_motion.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, std430) readonly buffer NgDil { uint d[]; } dil;
+layout(set = 0, binding = 2, std430) buffer NgKeys { uint k[]; } keys;
+#ifdef WRITE
+layout(set = 0, binding = 3, std430) writeonly buffer NgField { uint f[]; } field;
+#endif
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, ng.render_size)))
+        return;
+    const uint at = uint(o.y * ng.render_size.x + o.x) * 2u;
+    uint bm = dil.d[at];
+    float depth = uintBitsToFloat(dil.d[at + 1u]);
+    uint key = floatBitsToUint(depth) + 1u; // + 1 so the sky (depth 0) still counts
+    ivec2 f = ivec2(floor(vec2(o) + (1.0 - ng.t) * unpackHalf2x16(bm)));
+    for (int j = 0; j < 4; j++) {
+        ivec2 q = f + ivec2(j & 1, j >> 1);
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ng.render_size)))
+            continue;
+        uint i = uint(q.y * ng.render_size.x + q.x);
+#ifdef WRITE
+        if (keys.k[i] == key) {
+            field.f[i * 2u] = bm;
+            field.f[i * 2u + 1u] = cell_word(depth, SCATTERED);
+        }
+#else
+        atomicMax(keys.k[i], key);
+#endif
+    }
+}

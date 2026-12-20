@@ -1,0 +1,425 @@
+#version 450
+// text/text.comp - the text layer: a grid of character cells, a few filled boxes and a bar graph, drawn over a frame
+// that is shown.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// core/text.c fills the grid (binding 2) and dispatches this pass over the part of the frame that has anything, once
+// for each frame shown (the added ones and the game's), after the generator. The font (binding 3) is
+// tools/gen_font.py's. Places are in "layout" texels: the frame's own on a frame 2560 wide or more, else two a frame
+// texel (word 2). The grid's words (core/text.h struct text_head):
+//   0   origin x | y << 16 of the dispatch, frame texels      1  width | height << 16 of the dispatch
+//   2   shift: 0 = layout texels are the frame's, 1 = half    3  boxes
+//   4   palette[16], RGBA8, red in the low byte; alpha scales what is drawn in that colour
+//   20  graph x0 | y0 << 16, 21 x1 | y1 << 16 (layout texels, x1 y1 outside), 22 bars, 23 palette indexes (4 bits
+//       each): usual bar, slow bar, very slow bar, lines; 24..26 the lines' heights from the bottom
+//   32  boxes[16], 8 words: x0 | y0 << 16, x1 | y1 << 16, colour 0, colour 1, radius | gradient along x << 16, border
+//       colour, border width, unused
+//   160 bars[120], 16 bits each, oldest first: height in layout texels | kind << 12 (0 usual, 1 slow, 2 very slow)
+//   220 the intro's logo: x0 | y0 << 16, 221 x1 | y1 << 16 (layout texels, x1 y1 outside; 221 = 0: no logo), 222 its
+//       palette index
+//   223 the mark in place of the game's VI: the box it covers x0 | y0 << 16, 224 x1 | y1 << 16 (layout texels; 224 = 0:
+//       no mark), 225 226 the field's box as 220 221, 227 palette index | probes << 8 | cover probes << 16 | 1 << 24 when
+//       the grid holds nothing else (core/text.h TEXT_MARK_ALONE); 228.. the probes, frame texels: x | y << 13 |
+//       kind << 26 | reach << 28 (core/text.h TEXT_PROBE_*)
+//   242 the intro's logo as the sunset picture (intro_style 1), or the settings card's QR code: x0 | y0 << 16, 243
+//       x1 | y1 << 16 (layout texels; 243 = 0: none), 244 the palette index whose alpha fades it
+//   245 the settings card's text, two parts of 4 words: x0 | y0 << 16, x1 | y1 << 16 (layout texels; the second = 0:
+//       none), byte offset of its index bytes in binding 5 | palette index of its fade << 24, width | height << 16
+//   256 cells, 192 x 68, 16 bits each: code 0..6, shadow 7, palette index 8..11
+// The font (binding 3) holds the glyphs, then NG's mark FGNG: a distance field of LOGO_W x LOGO_H bytes
+// (tools/gen_font.py) to the edges of the letters' strokes, scaled over a box with sharp edges at any size. The pass
+// fills what is inside: the strokes are the letters' outlines, mitred inside and out (made so in tools/gen_font.py), as
+// the game's VI. Under the intro's logo the pass also measures the frame as it was before it drew: one texel in 8 x 8
+// where the logo draws nothing (CLEAR field texels off its strokes) counted into binding 4, the black ones into word 0 and the others
+// into word 1 (core/text.h TEXT_SEEN_*), which core/text.c reads back once the frame is done (the intro ends when the
+// game's own picture comes, core/textinfo.c ti_picture).
+// The sunset picture (binding 5: tools/gen_sunset.py, core/text.h TEXT_PICTURE_*; core/text.c lays it out over 8-bit
+// frames only, its colours are not made for the 10-bit encoding): 256 colours, already
+// multiplied by their alpha, and an index a texel, read bilinear over its box and laid over the frame with the fade of
+// word 244's palette alpha. Its measurement of the frame is the logo's, only where the picture's nearest texel has index
+// 0 (nothing of the picture within 3 texels): the pass never counts what it draws itself. Once the intro is over the
+// settings card (core/text.c qr_step) takes that place: the QR code as the picture, and its text as two parts, index
+// bytes further on in binding 5 with the same 256 colours (core/textgrid.c tq_card), each read as the picture over its
+// own box (no measurement). The card in 10-bit frames too (NG_HDR: binding 5 there as well, its colours at the UI's
+// paper white as the text's; the owner, 2026-12-10: the QR code showed in SDR only).
+// The mark (8-bit only): core/text.c runs this pass twice into each frame. First as the probes, one group (its frame
+// block's phase is 1): each of the first invocations reads its probe's texel (a pink probe the most pink of a few down
+// a column) and counts it into word 2 of binding 4 when it looks as the VI's (pink, or the panel's colour), a cover
+// probe also its colour into word 3. Then as the pass: in the mark's boxes it covers and draws only when every probe
+// passed, so it reads the frame as it was before anything was drawn into it and every group decides the same. When the
+// grid holds only the mark and the probes did not pass, every group leaves at once, before it reads the frame. A texel
+// the pass leaves as it was is not written back.
+// NG_HDR=1 (passes.txt): the variant for 10-bit display buffers (core/hdr.c): colours at the UI's paper white, the
+// frame's 2-bit alpha kept. The generators read the game's older frame from a copy taken before this pass drew into it
+// (core/text.c), so they never see this text; without that copy (a debug capture holds its place) they do not run and
+// the added frames are the game's newer frame as it is (core/show.c). The 8-bit pass still sets alpha 255 where it
+// drew, the game's mark for UI (shaders/motion/ui.glsl), for the mark alone, which is drawn without the copy.
+#extension GL_GOOGLE_include_directive : require
+#include "ng_frame.glsl"
+#ifndef NG_HDR
+#define NG_HDR 0
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, rgba8) uniform image2D dst;
+layout(set = 0, binding = 2, std430) readonly buffer NgText { uint w[]; } text;
+layout(set = 0, binding = 3, std430) readonly buffer NgFont { uint f[]; } font;
+layout(set = 0, binding = 4, std430) buffer NgSeen { uint n[]; } seen; // this target's own: core/text.h TEXT_SEEN_*
+layout(set = 0, binding = 5, std430) readonly buffer NgPicture { uint p[]; } pic; // the sunset picture, the card
+
+const int CELL_W = 20;
+const int CELL_H = 32;
+const int COLS = 192;
+const int ROWS = 68;
+const uint PALETTE_AT = 4u;
+const uint GRAPH_AT = 20u;
+const uint BOXES_AT = 32u;
+const uint BARS_AT = 160u;
+const uint CELLS_AT = 256u;
+const uint LOGO_AT = 220u;
+const uint MARK_AT = 223u;
+const uint PROBES_AT = 228u;
+const uint PICTURE_AT = 242u;
+const uint PARTS_AT = 245u;   // the settings card's text (core/text.h struct text_part_words)
+const uint PARTS = 2u;
+const uint PIC_SIZE = 1u;     // the picture's words: width | height << 16
+const uint PIC_COLOURS = 4u;  //   256 colours
+const uint PIC_INDEX = 260u;  //   an index a texel, a byte each
+const uint FONT_LOGO = 3840u; // words: after the 96 glyphs of 40 words
+const int LOGO_W = 236;
+const int LOGO_H = 72;
+const float LOGO_STEP = 16.0; // the field's steps a field texel; 128 is the edge
+const float CLEAR = 3.0;      // field texels off the strokes the intro's measurement keeps
+const float LIT = 0.1;        // a texel brighter than this is not black (the game's own picture). In the NG_HDR
+                              // variant this is the encoded 10-bit value, not calibrated: the deferred HDR test
+const vec3 PINK = vec3(255.0, 131.0, 185.0) / 255.0; // the VI's (core/textinfo.c MARK_R G B)
+const vec3 PANEL = vec3(24.0, 24.0, 36.0) / 255.0;   // the pause menu's panel under it
+const float PANEL_OFF = 14.0 / 255.0;                // a panel probe: each channel this near the panel's
+const float PINK_OFF = 0.15;                         // a pink probe: this near the line from the panel to the pink
+const float PINK_MIN = 0.7;                          //   and this far along it
+const uint MARK_ALONE = 1u << 24;                    // word 227: the grid holds nothing but the mark
+const int BARS = 120;
+const ivec2 SHADOW = ivec2(3, 3); // the text's shadow, down and to the right
+
+vec4 rgba(uint c)
+{
+    return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24)) / 255.0;
+}
+
+vec4 pal(uint i)
+{
+    return rgba(text.w[PALETTE_AT + (i & 15u)]);
+}
+
+ivec2 at(uint word)
+{
+    return ivec2(int(word & 0xffffu), int(word >> 16));
+}
+
+// what is drawn, in the frame's units: 10-bit buffers get ps5-mvfg's paper white for the UI, not 10000 nits
+vec3 ui(vec3 c)
+{
+#if NG_HDR
+    return c * (166.0 / 255.0);
+#else
+    return c;
+#endif
+}
+
+// coverage of the glyph at layout texel lp, 0..1, and the cell it belongs to
+float cover(ivec2 lp, out uint cell)
+{
+    cell = 0u;
+    if (lp.x < 0 || lp.y < 0)
+        return 0.0;
+    ivec2 c = lp / ivec2(CELL_W, CELL_H);
+    if (c.x >= COLS || c.y >= ROWS)
+        return 0.0;
+    uint i = uint(c.y * COLS + c.x);
+    cell = (text.w[CELLS_AT + i / 2u] >> ((i & 1u) * 16u)) & 0xffffu;
+    uint code = cell & 127u;
+    if (code <= 32u)
+        return 0.0;
+    ivec2 q = lp - c * ivec2(CELL_W, CELL_H);
+    uint bit = uint(q.y * CELL_W + q.x) * 2u;
+    return float((font.f[(code - 32u) * 40u + bit / 32u] >> (bit & 31u)) & 3u) / 3.0;
+}
+
+float field_at(ivec2 q)
+{
+    uint i = uint(q.y * LOGO_W + q.x);
+    return float((font.f[FONT_LOGO + i / 4u] >> ((i & 3u) * 8u)) & 255u);
+}
+
+// the letters' distance to their edge at q (field texels, bilinear), in field texels, below 0 inside
+float logo_distance(vec2 q)
+{
+    q = clamp(q - 0.5, vec2(0.0), vec2(float(LOGO_W - 1), float(LOGO_H - 1)));
+    ivec2 i = ivec2(q);
+    ivec2 j = min(i + 1, ivec2(LOGO_W - 1, LOGO_H - 1));
+    vec2 f = q - vec2(i);
+    float v = mix(mix(field_at(i), field_at(ivec2(j.x, i.y)), f.x), mix(field_at(ivec2(i.x, j.y)), field_at(j), f.x), f.y);
+    return (v - 128.0) / LOGO_STEP;
+}
+
+// the mark over the box a..z (layout texels) at frame texel p: its strokes' cover 0..1, and the distance in field
+// texels in d. The soft edge is a frame texel wide, at any size
+float outline(ivec2 p, int shift, ivec2 a, ivec2 z, out float d)
+{
+    float per = float(z.x - a.x) / float(LOGO_W); // layout texels a field texel
+    float scale = float(1 << shift);
+    d = logo_distance(((vec2(p) + 0.5) * scale - vec2(a)) / per);
+    float t = per / scale; // frame texels a field texel
+    return clamp(0.5 - d * t, 0.0, 1.0);
+}
+
+#if !NG_HDR
+// how far c lies from the panel's colour towards the VI's pink, 0..1; -1 when it is off that line (another colour)
+float pinkness(vec3 c)
+{
+    vec3 d = PINK - PANEL, v = c - PANEL;
+    float t = dot(v, d) / dot(d, d);
+    return length(v - t * d) <= PINK_OFF * length(d) ? t : -1.0;
+}
+
+// the probes' run: one group, one probe an invocation, into this target's counts (words 2 and 3)
+void mark_probe()
+{
+    uint k = gl_LocalInvocationIndex;
+    uint n = (text.w[MARK_AT + 4u] >> 8) & 255u;
+    if (k >= n || k >= 32u)
+        return;
+    uint w = text.w[PROBES_AT + k];
+    ivec2 c = ivec2(int(w & 0x1fffu), int((w >> 13) & 0x1fffu));
+    uint kind = (w >> 26) & 3u;
+    int reach = int(w >> 28);
+    bool ok;
+    if (kind == 1u) {
+        float best = -1.0;
+        for (int i = -reach; i <= reach; i++)
+            best = max(best, pinkness(imageLoad(dst, clamp(c + ivec2(0, i), ivec2(0), ng.display_size - 1)).rgb));
+        ok = best >= PINK_MIN;
+    } else {
+        vec3 v = imageLoad(dst, clamp(c, ivec2(0), ng.display_size - 1)).rgb;
+        ok = all(lessThanEqual(abs(v - PANEL), vec3(PANEL_OFF)));
+        if (ok && kind == 3u) {
+            uvec3 b = uvec3(v * 255.0 + 0.5);
+            atomicAdd(seen.n[3], b.r | (b.g << 10) | (b.b << 20));
+        }
+    }
+    if (ok)
+        atomicAdd(seen.n[2], 1u);
+}
+#endif
+
+// the index of texel q of a picture w texels wide whose index bytes start at word base
+uint pic_index(uint base, ivec2 q, int w)
+{
+    uint i = uint(q.y * w + q.x);
+    return (pic.p[base + i / 4u] >> ((i & 3u) * 8u)) & 255u;
+}
+
+// the picture at q (its texels, bilinear): colour multiplied by alpha, and alpha; clear = its nearest texel is index 0
+vec4 picture(uint base, vec2 q, ivec2 n, out bool clear)
+{
+    ivec2 near = clamp(ivec2(q), ivec2(0), n - 1);
+    clear = pic_index(base, near, n.x) == 0u;
+    q = clamp(q - 0.5, vec2(0.0), vec2(n - 1));
+    ivec2 i = ivec2(q);
+    ivec2 j = min(i + 1, n - 1);
+    vec2 f = q - vec2(i);
+    vec4 a = rgba(pic.p[PIC_COLOURS + pic_index(base, i, n.x)]);
+    vec4 b = rgba(pic.p[PIC_COLOURS + pic_index(base, ivec2(j.x, i.y), n.x)]);
+    vec4 c = rgba(pic.p[PIC_COLOURS + pic_index(base, ivec2(i.x, j.y), n.x)]);
+    vec4 d = rgba(pic.p[PIC_COLOURS + pic_index(base, j, n.x)]);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+#if !NG_HDR
+shared uint mark_seen[2]; // this target's probes that passed, the cover's colour: read once a group
+#endif
+
+void main()
+{
+#if !NG_HDR
+    if (ng.phase > 0.5) {
+        mark_probe();
+        return;
+    }
+    // the probes' result, read by one invocation of each group that touches the mark's boxes. An atomic reads it from
+    // the GPU's L2, where the probes' run left it: a nearer cache may still hold the counts' line as an earlier target's
+    // pass read it (the three targets' counts share it), from before these probes ran
+    if (gl_LocalInvocationIndex == 0u) {
+        mark_seen[0] = 0u;
+        mark_seen[1] = 0u;
+        int s = int(text.w[2] & 1u);
+        ivec2 ga = (at(text.w[0]) + ivec2(gl_WorkGroupID.xy) * 8) << s, gz = ga + (8 << s);
+        ivec2 ba = min(at(text.w[MARK_AT]), at(text.w[MARK_AT + 2u])), bz = max(at(text.w[MARK_AT + 1u]), at(text.w[MARK_AT + 3u]));
+        if (text.w[MARK_AT + 1u] != 0u && all(lessThan(ga, bz)) && all(greaterThan(gz, ba))) {
+            mark_seen[0] = atomicOr(seen.n[2], 0u);
+            mark_seen[1] = atomicOr(seen.n[3], 0u);
+        }
+    }
+    barrier();
+    // the grid holds only the mark and this group has no mark to draw: nothing to do here (the same for the whole group)
+    uint alone = text.w[MARK_AT + 4u];
+    if ((alone & MARK_ALONE) != 0u && mark_seen[0] != ((alone >> 8) & 255u))
+        return;
+#endif
+    ivec2 origin = at(text.w[0]), size = at(text.w[1]);
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, size)))
+        return;
+    ivec2 p = origin + g;
+    if (any(greaterThanEqual(p, ng.display_size)))
+        return;
+    int shift = int(text.w[2] & 1u);
+    ivec2 lp = p << shift;
+    vec4 frame = imageLoad(dst, p);
+    vec3 col = frame.rgb;
+    float drawn = 0.0;
+
+#if !NG_HDR
+    // the mark in place of the game's VI, under everything else: only when the probes found the VI in this frame
+    ivec2 ma = at(text.w[MARK_AT]), mz = at(text.w[MARK_AT + 1u]);
+    ivec2 fa = at(text.w[MARK_AT + 2u]), fz = at(text.w[MARK_AT + 3u]);
+    bool in_cover = mz.x > ma.x && all(greaterThanEqual(lp, ma)) && all(lessThan(lp, mz));
+    bool in_field = mz.x > ma.x && fz.x > fa.x && all(greaterThanEqual(lp, fa)) && all(lessThan(lp, fz));
+    if (in_cover || in_field) {
+        uint mark = text.w[MARK_AT + 4u];
+        if (((mark >> 8) & 255u) != 0u && mark_seen[0] == ((mark >> 8) & 255u)) {
+            if (in_cover) {
+                uint s = mark_seen[1];
+                float covers = float(max((mark >> 16) & 255u, 1u)) * 255.0;
+                col = vec3(float(s & 1023u), float((s >> 10) & 1023u), float((s >> 20) & 1023u)) / covers;
+                drawn = 1.0;
+            }
+            if (in_field) {
+                float d;
+                vec4 k = pal(mark);
+                float a = k.a * outline(p, shift, fa, fz, d);
+                col = mix(col, k.rgb, a);
+                drawn = max(drawn, a);
+            }
+        }
+    }
+#endif
+
+    uint boxes = min(text.w[3], 16u);
+    for (uint b = 0u; b < boxes; b++) {
+        uint o = BOXES_AT + b * 8u;
+        vec2 a = vec2(at(text.w[o])), z = vec2(at(text.w[o + 1u]));
+        float r = float(text.w[o + 4u] & 0xffffu);
+        vec2 half_size = (z - a) * 0.5;
+        vec2 d = abs(vec2(lp) + 0.5 - (a + half_size)) - (half_size - r);
+        float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r; // to the rounded edge, below 0 inside
+        float inside = clamp(0.5 - dist, 0.0, 1.0);
+        if (inside <= 0.0)
+            continue;
+        float t = (text.w[o + 4u] >> 16) != 0u ? (float(lp.x) - a.x) / max(z.x - a.x, 1.0)
+                                               : (float(lp.y) - a.y) / max(z.y - a.y, 1.0);
+        vec4 k = mix(rgba(text.w[o + 2u]), rgba(text.w[o + 3u]), clamp(t, 0.0, 1.0));
+        col = mix(col, ui(k.rgb), k.a * inside);
+        drawn = max(drawn, k.a * inside);
+        float bw = float(text.w[o + 6u]);
+        if (bw > 0.0) {
+            vec4 e = rgba(text.w[o + 5u]);
+            col = mix(col, ui(e.rgb), e.a * inside * clamp(dist + bw + 0.5, 0.0, 1.0));
+        }
+    }
+
+    // the intro's logo: NG's mark, one colour
+    ivec2 la = at(text.w[LOGO_AT]), lz = at(text.w[LOGO_AT + 1u]);
+    if (lz.x > la.x && all(greaterThanEqual(lp, la)) && all(lessThan(lp, lz))) {
+        float d;
+        float a = outline(p, shift, la, lz, d);
+        // the count only clear of the strokes, where the logo leaves the frame as it is: a buffer the game shows again
+        // without drawing it anew still holds NG's logo of before, and that must not count as the game's picture.
+        // Word 0 the black ones, word 1 the others: the samples are the two together (core/text.c seen_read)
+        if (((p.x | p.y) & 7) == 0 && d >= CLEAR)
+            atomicAdd(seen.n[dot(frame.rgb, vec3(0.2126, 0.7152, 0.0722)) > LIT ? 1 : 0], 1u);
+        vec4 k = pal(text.w[LOGO_AT + 2u]);
+        col = mix(col, ui(k.rgb), k.a * a);
+        drawn = max(drawn, k.a * a);
+    }
+
+    // the intro's logo as the sunset picture (intro_style 1, 8-bit frames only), or the settings card's QR code, with
+    // the logo's measurement where it draws nothing
+    ivec2 pa = at(text.w[PICTURE_AT]), pz = at(text.w[PICTURE_AT + 1u]);
+    if (pz.x > pa.x && all(greaterThanEqual(lp, pa)) && all(lessThan(lp, pz))) {
+        uint size = pic.p[PIC_SIZE];
+        ivec2 n = ivec2(int(size & 0xffffu), int(size >> 16));
+        vec2 q = ((vec2(p) + 0.5) * float(1 << shift) - vec2(pa)) / vec2(pz - pa) * vec2(n);
+        bool clear;
+        vec4 c = picture(PIC_INDEX, q, n, clear);
+        if (((p.x | p.y) & 7) == 0 && clear)
+            atomicAdd(seen.n[dot(frame.rgb, vec3(0.2126, 0.7152, 0.0722)) > LIT ? 1 : 0], 1u);
+        float fade = pal(text.w[PICTURE_AT + 2u]).a;
+        col = col * (1.0 - c.a * fade) + ui(c.rgb) * fade;
+        drawn = max(drawn, c.a * fade);
+    }
+    // the settings card's text: pictures as the one above, each over its own box, with no measurement
+    for (uint k = 0u; k < PARTS; k++) {
+        uint o = PARTS_AT + k * 4u;
+        ivec2 ka = at(text.w[o]), kz = at(text.w[o + 1u]);
+        if (kz.x <= ka.x || any(lessThan(lp, ka)) || any(greaterThanEqual(lp, kz)))
+            continue;
+        uint where = text.w[o + 2u], size = text.w[o + 3u];
+        ivec2 n = ivec2(int(size & 0xffffu), int(size >> 16));
+        vec2 q = ((vec2(p) + 0.5) * float(1 << shift) - vec2(ka)) / vec2(kz - ka) * vec2(n);
+        bool clear;
+        vec4 c = picture((where & 0xffffffu) / 4u, q, n, clear);
+        float fade = pal(where >> 24).a;
+        col = col * (1.0 - c.a * fade) + ui(c.rgb) * fade;
+        drawn = max(drawn, c.a * fade);
+    }
+
+    // the frame time graph: a dark backing, lines a display frame apart, a bar a frame of the game, newest right
+    uint bars = min(text.w[GRAPH_AT + 2u], uint(BARS));
+    ivec2 ga = at(text.w[GRAPH_AT]), gz = at(text.w[GRAPH_AT + 1u]);
+    if (bars > 0u && all(greaterThanEqual(lp, ga)) && all(lessThan(lp, gz))) {
+        uint kinds = text.w[GRAPH_AT + 3u];
+        col = mix(col, vec3(0.0), 0.5);
+        drawn = 1.0;
+        int up = gz.y - 1 - lp.y;
+        for (uint k = 0u; k < 3u; k++) {
+            int line = int(text.w[GRAPH_AT + 4u + k]);
+            if (line > 0 && up >= line && up < line + 2) {
+                vec4 c = pal(kinds >> 12u);
+                col = mix(col, ui(c.rgb), c.a * (k == 0u ? 0.30 : 0.16));
+            }
+        }
+        int i = (lp.x - ga.x) / max((gz.x - ga.x) / BARS, 1) - (BARS - int(bars));
+        if (i >= 0 && i < int(bars)) {
+            uint word = (text.w[BARS_AT + uint(i) / 2u] >> ((uint(i) & 1u) * 16u)) & 0xffffu;
+            int h = int(word & 0xfffu);
+            uint kind = word >> 12u;
+            if (kind < 3u && up < h) {
+                vec4 c = pal(kinds >> (kind * 4u));
+                float a = kind == 0u ? (up >= h - 4 ? 1.0 : 0.22) : 0.95;
+                col = mix(col, ui(c.rgb), c.a * a);
+            }
+        }
+    }
+
+    uint cell, shadow_cell;
+    float shadow = cover(lp - SHADOW, shadow_cell);
+    if (shadow > 0.0 && (shadow_cell & 128u) != 0u) {
+        float a = 0.7 * shadow * pal(shadow_cell >> 8u).a;
+        col = mix(col, vec3(0.0), a);
+        drawn = max(drawn, a);
+    }
+    float ink = cover(lp, cell);
+    if (ink > 0.0) {
+        vec4 c = pal(cell >> 8u);
+        col = mix(col, ui(c.rgb), ink * c.a);
+        drawn = max(drawn, ink * c.a);
+    }
+    if (drawn <= 0.0 && all(equal(col, frame.rgb)))
+        return; // left as it was (a box's border can change a texel with drawn still 0): no write
+#if NG_HDR
+    imageStore(dst, p, vec4(col, frame.a));
+#else
+    imageStore(dst, p, vec4(col, drawn > 0.0 ? 1.0 : frame.a));
+#endif
+}

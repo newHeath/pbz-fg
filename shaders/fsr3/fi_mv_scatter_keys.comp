@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// NG port of ps5-mvfg's native/m3b3/fsr3/fi_mv_scatter_keys.comp (Sword), adapted from the AMD FidelityFX SDK.
+// SPDX-License-Identifier: MIT (the licence: shaders/fsr3/README.md). NG's changes: the block at binding 0 in
+// place of push constants (fsr3_block.glsl), every other binding one higher, combined samplers in place of
+// separate textures, the luma pyramid R8 UNORM.
+// Phase 2 Pass 12: Forward-project 1280x720 dilated Frame B motion vectors to time t0 (and t1 when gens == 2),
+// resolving occlusions via 32-bit atomicMax on monotonic nearness keys (4x fewer atomics than 1440p, fits in GL2).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint MW = 1280u, MH = 720u, MN = MW * MH;
+const float INV_S720 = 1.0 / 3.0; // mv4K -> 720p texels (3840 / 1280 = 3.0)
+
+#include "fsr3_block.glsl"
+
+layout(set = 0, binding = 1) uniform sampler2D dmCurr; // 1280x720 g_fsr3_dm[seq % 3]
+layout(std430, set = 0, binding = 2) buffer Keys { uint k[]; } keys;
+
+void splat_keys(uint which, vec2 pos, uint key)
+{
+    ivec2 f = ivec2(floor(pos));
+    for (int j = 0; j < 4; ++j)
+    {
+        ivec2 q = f + ivec2(j & 1, j >> 1);
+        if (q.x >= 0 && q.y >= 0 && q.x < int(MW) && q.y < int(MH))
+            atomicMax(keys.k[which * MN + uint(q.y) * MW + uint(q.x)], key);
+    }
+}
+
+void main()
+{
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(MW) || o.y >= int(MH))
+        return;
+
+    vec4 dm = texelFetch(dmCurr, o, 0);
+    vec2 mv720 = dm.xy * INV_S720;
+    uint key = floatBitsToUint(max(dm.z, 1e-4));
+
+    splat_keys(0u, vec2(o) + (1.0 - pc.t) * mv720, key);
+    if (pc.dir > 1u)
+        splat_keys(1u, vec2(o) + (1.0 - (2.0 / 3.0)) * mv720, key);
+}

@@ -1,0 +1,209 @@
+#version 450
+// motion/guard.comp - MOTION, after the resolve: the player taken from the newer game frame inside her outline.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// On the player's head and hair the warp's guess flips from one added frame to the next (ghosting, flicker). The
+// Guard finds her by the game's own depth and motion (B's snapshot) and, inside her outline, puts B moved by her own
+// vector over the generated frame. Her tests, after LPZ Framegen's "Guard" (GPL-3.0): her depth taken where a
+// third-person camera puts her; "near"; "upright" (a point a little lower on the screen is not much nearer: on a floor
+// it is); far background close by; the same vector as her neighbourhood.
+// The method and its numbers are ps5-mvfg's (Sword and contributors, its mvfg.comp PASS 8), found on the console.
+//
+// Five steps, one pass each (-DSTEP=n), run in this order (ps5-mvfg numbers them by its `half_`: 0, 1, 2, 4, 3):
+//   0 ref      her reference depth: one invocation
+//   1 mask     a coarse mask: which 8x8 blocks of render texels hold something as near as she is
+//   2 grow     that mask grown by GROW blocks
+//   3 records  one record per render texel inside the grown mask: her vector at the nearest point around, whether
+//              that point is upright with far background close by, and how much of the texel's 3x3 is her
+//   4 apply    the generated frame at ng.t, from the records; blocks outside the grown mask are read once and left
+// The tests run once per render texel (step 3), not per shown pixel and added frame: done per shown pixel the Guard
+// was MOTION's most expensive part on a PS5 Pro (about 2 ms a frame with the player close to the camera).
+//
+// The guard buffer, one word each, laid out for the live render size (n = the blocks, rounded up):
+//   [0]                  her reference depth (float bits): step 0 writes it, the others read it
+//   [1, 1 + n)           the mask
+//   [1 + n, 1 + 2n)      the grown mask
+//   [1 + 2n, + w * h)    the records (only those inside the grown mask are written, and only those are read)
+#extension GL_GOOGLE_include_directive : require
+#include "ng_motion.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+#if STEP == 0 || STEP == 1 || STEP == 3
+layout(set = 0, binding = 1, std430) readonly buffer NgSnap { uint data[]; } snap;
+#endif
+layout(set = 0, binding = 2, std430) buffer NgGuard { uint v[]; } guard;
+#if STEP == 4
+layout(set = 0, binding = 3) uniform sampler2D older;    // A
+layout(set = 0, binding = 4) uniform sampler2D newer;    // B: the game frame she is taken from
+layout(set = 0, binding = 5, rgba8) uniform image2D dst; // the resolve's frame: read, and her pixels written in
+// the game's UI layer's masks (core/ui.c)
+#define UI_BLOCK_BINDING 7
+#define UI_BUF_BINDING 6
+#define UI_BUF_ACCESS readonly
+#include "ng_ui.glsl"
+#endif
+
+const uint REF = 0u;
+const int GROW = 6;          // 48 render texels: her outline moves with her vector between the two game frames
+const uint OK = 1u << 24;    // a record's point is upright, with far background close by
+
+ivec2 blocks() { return (ng.render_size + 7) / 8; }
+uint mask_at(ivec2 b) { return 1u + uint(b.y * blocks().x + b.x); }
+uint grown_at(ivec2 b) { return 1u + uint(blocks().x * blocks().y + b.y * blocks().x + b.x); }
+uint record_at(ivec2 q) { return 1u + uint(2 * blocks().x * blocks().y + q.y * ng.render_size.x + q.x); }
+bool in_grown(ivec2 q) { return guard.v[grown_at(q >> 3)] != 0u; }
+
+// a record: her vector in 1/8 render texel (12 bits each, +-256 texels), OK, and 7 bits of "how much is her"
+uint record(vec2 m, bool ok, float share)
+{
+    const ivec2 v = clamp(ivec2(round(m * 8.0)) + 2048, ivec2(0), ivec2(4095));
+    return uint(v.x) | (uint(v.y) << 12) | (ok ? OK : 0u) | (uint(clamp(share, 0.0, 1.0) * 127.0 + 0.5) << 25);
+}
+vec2 record_motion(uint r) { return (vec2(float(r & 4095u), float((r >> 12) & 4095u)) - 2048.0) / 8.0; }
+float record_share(uint r) { return float(r >> 25) / 127.0; }
+
+#if STEP == 0 || STEP == 1 || STEP == 3
+uint texel(ivec2 q)
+{
+    q = clamp(q, ivec2(0), ng.render_size - 1);
+    return ng.cur + uint(q.y * ng.render_size.x + q.x) * 2u;
+}
+float depth_at(ivec2 q) { return uintBitsToFloat(snap.data[texel(q) + 1u]); }
+vec2 motion_at(ivec2 q) { return unpackHalf2x16(snap.data[texel(q)]); }
+#endif
+
+void main()
+{
+#if STEP == 0
+    if (any(notEqual(gl_GlobalInvocationID.xy, uvec2(0u))))
+        return;
+    // where a third-person camera puts her: the nearest (reversed depth: the largest) of five points at 62 % of the
+    // height, 44 to 56 % of the width
+    float ref = 0.0;
+    for (int j = 0; j < 5; j++)
+        ref = max(ref, depth_at(ivec2(int(float(ng.render_size.x) * (0.44 + 0.03 * float(j))), int(float(ng.render_size.y) * 0.62))));
+    guard.v[REF] = floatBitsToUint(ref);
+#else
+    const float ref = uintBitsToFloat(guard.v[REF]);
+    if (!(ref > 0.0))
+        return; // only sky there: no player
+    const float lim = ref * 0.6; // "near": at most 1 / 0.6 times her distance
+#if STEP == 1
+    const ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(b, blocks())))
+        return;
+    // every other texel of the block, 16 in all: any of them that near
+    bool near_ = false;
+    for (int j = 0; j < 16 && !near_; j++)
+        near_ = depth_at(b * 8 + ivec2((j & 3) * 2 + 1, (j >> 2) * 2 + 1)) >= lim;
+    guard.v[mask_at(b)] = near_ ? 1u : 0u;
+#elif STEP == 2
+    const ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(b, blocks())))
+        return;
+    bool any_ = false;
+    for (int y = -GROW; y <= GROW && !any_; y++)
+        for (int x = -GROW; x <= GROW && !any_; x++)
+            any_ = guard.v[mask_at(clamp(b + ivec2(x, y), ivec2(0), blocks() - 1))] != 0u;
+    guard.v[grown_at(b)] = any_ ? 1u : 0u;
+#elif STEP == 3
+    const ivec2 q0 = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q0, ng.render_size)) || !in_grown(q0))
+        return; // outside the grown mask: never read
+    // the nearest point around: her depth and her vector there (a dotted hair edge moves with her)
+    const ivec2 AROUND[9] = ivec2[9](ivec2(0, 0), ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3), ivec2(7, 7),
+                                     ivec2(-7, 7), ivec2(7, -7), ivec2(-7, -7));
+    float bd = -1.0;
+    vec2 bm = vec2(0.0);
+    ivec2 bq = q0;
+    for (int j = 0; j < 9; j++) {
+        const float d = depth_at(q0 + AROUND[j]);
+        if (d > bd) {
+            bd = d;
+            bm = motion_at(q0 + AROUND[j]);
+            bq = q0 + AROUND[j];
+        }
+    }
+    uint rec = 0u;
+    if (bd >= lim) {
+        // upright: 3 % of the height lower is not much nearer (on a floor every row down is nearer; on a body not)
+        const int dy = max(ng.render_size.y * 3 / 100, 8);
+        bool ok = !(depth_at(bq + ivec2(0, dy)) > bd * 1.07);
+        // far background close by (a floor seen from above has none: that is not her). 16 points on two rings, 40 and
+        // 110 texels out at a 2304 wide render
+        if (ok) {
+            bool far_ = false;
+            for (int j = 0; j < 16 && !far_; j++) {
+                const float an = float(j & 7) * 0.7854 + float(j >> 3) * 0.39;
+                const ivec2 q = bq + ivec2(round(vec2(cos(an), sin(an)) * (j < 8 ? 40.0 : 110.0) * (float(ng.render_size.x) / 2304.0)));
+                far_ = depth_at(q) < bd * 0.75;
+            }
+            ok = far_;
+        }
+        // how much of this texel's 3x3 is her: near, and moving with her vector
+        const float tol = 1.5 + 0.15 * length(bm);
+        int n = 0;
+        for (int j = 0; j < 9; j++) {
+            const ivec2 q = q0 + ivec2(j % 3 - 1, j / 3 - 1);
+            if (depth_at(q) >= lim && length(motion_at(q) - bm) <= tol)
+                n++;
+        }
+        rec = record(bm, ok, smoothstep(3.0, 6.0, float(n)));
+    }
+    guard.v[record_at(q0)] = rec;
+#elif STEP == 4
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ng.display_size)))
+        return;
+    const vec2 size = vec2(ng.display_size);
+    // never over the compass bar (positions of a 3840 x 2160 picture). UI has no depth of its own: with a wall near
+    // the camera behind it ("her" by every test) its letters slid along with the wall's vector. Its letters and line
+    // are see-through, so the alpha test below does not catch them
+    const vec2 k = size / vec2(3840.0, 2160.0);
+    if (all(greaterThanEqual(vec2(p), vec2(1320.0, 30.0) * k)) && all(lessThan(vec2(p), vec2(2520.0, 170.0) * k)))
+        return;
+    const float s = size.x / float(ng.render_size.x);
+    const vec2 r = (vec2(p) + 0.5) / s - 0.5; // render coordinates
+    const ivec2 ri = clamp(ivec2(round(r)), ivec2(0), ng.render_size - 1);
+    if (!in_grown(ri))
+        return;
+    // the record here: her vector, and "this is her" (near, upright, far background close by)
+    const uint here = guard.v[record_at(ri)];
+    if ((here & OK) == 0u)
+        return;
+    const vec2 m = record_motion(here);
+    const vec2 src = r - (1.0 - ng.t) * m; // where this point is in B: as the resolve's qB
+    const ivec2 si = clamp(ivec2(round(src)), ivec2(0), ng.render_size - 1);
+    if (!in_grown(si))
+        return; // no record there
+    const uint there = guard.v[record_at(si)];
+    const float share = record_share(there);
+    if (share <= 0.0)
+        return;
+    // the point there must move with the vector that brought this pixel there: its record counts what moves with ITS
+    // vector. Without this the background she is about to cover (near, upright: a beam behind her head) was taken
+    // from where she already stands in B: her face a second time beside her in a fast pan
+    if (length(record_motion(there) - m) > 1.5 + 0.15 * length(m))
+        return;
+    const vec2 sp = (src + 0.5) * s; // in shown pixels
+    if (any(lessThan(sp, vec2(1.0))) || any(greaterThanEqual(sp, size - 1.0)))
+        return;
+    // opaque UI here in either game frame (the generated pixel shows one of them), or where her pixel comes from: left
+    // alone. Texel reads: the alpha of a filtered read is not the texels' on the console
+    if (texelFetch(older, p, 0).a >= 0.784 || texelFetch(newer, p, 0).a >= 0.784 ||
+        texelFetch(newer, clamp(ivec2(sp), ivec2(0), ng.display_size - 1), 0).a >= 0.784)
+        return;
+    // with the exact masks also UI the alpha above misses (see-through text, soft edges), here in either game frame
+    // or where her pixel comes from: the resolve held it, the Guard must not undo that (ps5-mvfg's mvfg.comp PASS 9
+    // asks the masks the same way)
+    if ((ui.flags & UI_EXACT) != 0u) {
+        const vec2 k4 = vec2(float(OW), float(OH)) / size;
+        if (uim(ui.maskA, ivec2(vec2(p) * k4)) || uim(ui.maskB, ivec2(vec2(p) * k4)) || uim(ui.maskB, ivec2(sp * k4)))
+            return;
+    }
+    const vec4 her = textureLod(newer, sp / size, 0.0);
+    const vec4 gen = imageLoad(dst, p);
+    imageStore(dst, p, vec4(mix(gen.rgb, her.rgb, share), gen.a));
+#endif
+#endif
+}

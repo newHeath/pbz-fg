@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0a0b">
+<title>Phantom Blade Zero · FGNG</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='10' fill='%23b3121a'/%3E%3Ctext x='32' y='45' font-size='40' text-anchor='middle' fill='%23efe8da' font-family='serif'%3E%E9%9B%B6%3C/text%3E%3C/svg%3E">
+<style>
+/* Phantom Blade Zero: ink, vermilion, ivory, aged gold */
+:root {
+  --night: #08080a; --ink: #efe8da; --dim: #a39a88; --red: #b3121a; --red2: #e5383b; --gold: #c9a227;
+  --card: rgba(20, 14, 14, .78); --line: rgba(179, 18, 26, .34); --line2: rgba(239, 232, 218, .12);
+  --brush: linear-gradient(90deg, #b3121a, #e5383b 55%, #c9a227);
+  color-scheme: dark;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html { background: var(--night); }
+body {
+  margin: 0; min-height: 100vh; color: var(--ink); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background:
+    radial-gradient(60rem 30rem at 15% -8%, rgba(179, 18, 26, .18), transparent 60%),
+    radial-gradient(50rem 30rem at 95% 10%, rgba(201, 162, 39, .06), transparent 55%),
+    #08080a;
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+header { display: flex; align-items: center; gap: 1rem; max-width: 46rem; margin: 0 auto; padding: 1.7rem 1rem 1rem; }
+.seal { flex: none; width: 3.6rem; height: 3.6rem; display: grid; place-items: center; border-radius: 8px;
+  background: var(--red); color: var(--ink); font: 900 2rem/1 "Songti SC", "Noto Serif SC", Georgia, serif;
+  box-shadow: 0 0 0 2px rgba(201, 162, 39, .5) inset, 0 6px 18px rgba(179, 18, 26, .35); }
+.hero { min-width: 0; }
+.hero h1 { margin: 0; font: 700 clamp(1.25rem, 4.8vw, 1.9rem)/1.05 "Songti SC", "Noto Serif SC", Georgia, serif;
+  letter-spacing: .16em; color: var(--ink); text-transform: uppercase; }
+.sub { margin: .35rem 0 0; color: var(--dim); font-size: .74rem; letter-spacing: .24em; text-transform: uppercase; }
+.sub span { color: var(--red2); }
+#bar { position: sticky; top: 0; z-index: 5; display: flex; gap: .5rem; align-items: center; justify-content: center; flex-wrap: wrap;
+  padding: .55rem 1rem; background: rgba(8, 8, 10, .88); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); font-size: .86rem; }
+.pill { padding: .16rem .7rem; border-radius: 99px; border: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+.pill b { color: var(--ink); font-weight: 600; }
+.pill.ok { border-color: rgba(229, 56, 59, .6); color: var(--red2); }
+.pill.bad { border-color: var(--red2); color: var(--red2); }
+main { max-width: 46rem; margin: 0 auto; padding: 1rem 1rem 4rem; }
+section { margin: 1.4rem 0 0; scroll-margin-top: 3.6rem; }
+h2 { margin: 0 0 .55rem .2rem; font-size: .78rem; letter-spacing: .22em; text-transform: uppercase; color: var(--red2); display: flex; align-items: center; gap: .7rem; }
+h2::after { content: ""; flex: 1; height: 2px; border-radius: 2px; background: var(--brush); opacity: .65; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.row { padding: .85rem 1rem; border-top: 1px solid var(--line2); }
+.row:first-child { border-top: 0; }
+.top { display: flex; align-items: center; gap: .8rem; min-height: 2.2rem; }
+.name { flex: 1; font-weight: 600; letter-spacing: .02em; }
+.name small { display: block; font: 400 .68rem/1.2 ui-monospace, Consolas, monospace; color: rgba(163, 154, 136, .65); letter-spacing: 0; }
+.tag { font-size: .64rem; letter-spacing: .08em; text-transform: uppercase; padding: .1rem .45rem; border-radius: 6px; margin-left: .4rem;
+  border: 1px solid rgba(201, 162, 39, .45); color: var(--gold); vertical-align: middle; font-weight: 600; white-space: nowrap; }
+.tag.p { border-color: rgba(163, 154, 136, .4); color: var(--dim); }
+.desc { margin: .3rem 0 0; color: var(--dim); font-size: .86rem; }
+.desc.long { display: none; }
+.row.open .desc.long { display: block; }
+.more { background: none; border: 0; color: var(--red2); font: inherit; font-size: .8rem; padding: .2rem 0 0; cursor: pointer; }
+/* a toggle */
+.sw { position: relative; flex: none; width: 3.3rem; height: 1.9rem; border-radius: 99px; border: 1px solid var(--line); background: rgba(8, 8, 10, .7); cursor: pointer; padding: 0; }
+.sw::after { content: ""; position: absolute; top: .19rem; left: .2rem; width: 1.4rem; height: 1.4rem; border-radius: 50%; background: var(--dim); transition: left .15s, background .15s; }
+.sw[aria-checked="true"] { background: var(--red); border-color: transparent; }
+.sw[aria-checked="true"]::after { left: 1.62rem; background: var(--ink); }
+/* named values */
+.opts { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .6rem; }
+.opts button { font: inherit; font-size: .88rem; color: var(--ink); background: rgba(8, 8, 10, .55); border: 1px solid var(--line); border-radius: 9px; padding: .45rem .8rem; cursor: pointer; min-height: 2.4rem; }
+.opts button[aria-pressed="true"] { background: var(--red); border-color: transparent; color: var(--ink); font-weight: 700; }
+/* a number */
+.num { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
+.num input[type=range] { flex: 1; accent-color: var(--red2); height: 2rem; min-width: 0; }
+.num input[type=number] { width: 5.6rem; font: inherit; color: var(--ink); background: rgba(8, 8, 10, .6); border: 1px solid var(--line); border-radius: 9px; padding: .4rem .5rem; text-align: right; }
+.num button { font: inherit; font-weight: 700; width: 2.4rem; height: 2.4rem; border-radius: 9px; border: 1px solid var(--line); background: rgba(8, 8, 10, .55); color: var(--ink); cursor: pointer; }
+button:focus-visible, input:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.row.busy { opacity: .6; }
+details > summary { list-style: none; cursor: pointer; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary h2::before { content: "+"; color: var(--gold); font-weight: 700; }
+details[open] > summary h2::before { content: "\2212"; }
+#gate { margin: 1rem 0 0; padding: 1rem; border-radius: 14px; border: 1px solid var(--red2); background: rgba(179, 18, 26, .1); display: none; }
+#gate p { margin: 0 0 .7rem; }
+#gate form { display: flex; gap: .5rem; }
+#gate input { flex: 1; min-width: 0; font: 600 1.3rem/1 ui-monospace, Consolas, monospace; letter-spacing: .3em; text-align: center; color: var(--ink); background: rgba(8, 8, 10, .7); border: 1px solid var(--line); border-radius: 9px; padding: .6rem; }
+#gate button, .act { font: inherit; font-weight: 700; color: var(--ink); background: var(--red); border: 0; border-radius: 9px; padding: .6rem 1.1rem; cursor: pointer; }
+.acts { display: flex; flex-wrap: wrap; gap: .6rem; padding: .9rem 1rem; }
+.act.ghost { background: none; color: var(--ink); border: 1px solid var(--line); font-weight: 600; text-decoration: none; }
+#toast { position: fixed; left: 50%; bottom: 1.2rem; transform: translateX(-50%); max-width: calc(100% - 2rem); padding: .6rem 1rem; border-radius: 10px;
+  background: #120d0d; border: 1px solid var(--line); color: var(--ink); font-size: .9rem; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 9; }
+#toast.on { opacity: 1; }
+#toast.bad { border-color: var(--red2); color: var(--red2); }
+footer { text-align: center; color: rgba(163, 154, 136, .6); font-size: .74rem; padding: 0 1rem 2rem; }
+#nav { display: none; }
+@media (hover: hover) {
+  .row:hover { background: rgba(179, 18, 26, .08); }
+  .sw:hover, .opts button:hover, .num button:hover, .act.ghost:hover { border-color: var(--red2); }
+  .opts button:hover:not([aria-pressed="true"]), .num button:hover, .act.ghost:hover { background: rgba(179, 18, 26, .18); }
+  .act:not(.ghost):hover, #gate button:hover { filter: brightness(1.15); }
+  .more:hover, #nav a:hover { color: var(--gold); }
+  details > summary:hover h2 { color: var(--gold); }
+}
+@media (min-width: 900px) {
+  header { max-width: 92rem; padding: 1.2rem 2rem .7rem; }
+  #bar { justify-content: flex-start; padding: .55rem max(2rem, calc((100% - 88rem) / 2)); }
+  .wrap { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 2rem; max-width: 92rem; margin: 0 auto; padding: 0 2rem; }
+  #nav { display: block; position: sticky; top: 2.9rem; align-self: start; max-height: calc(100vh - 2.9rem); overflow-y: auto; padding: 1.3rem 0 2rem; }
+  #nav a { display: block; padding: .42rem .8rem; border-left: 2px solid rgba(179, 18, 26, .25); color: var(--dim); text-decoration: none; font-size: .9rem; }
+  #nav a:focus-visible { outline-offset: -2px; }
+  #nav a[aria-current="true"] { border-left-color: var(--red2); color: var(--ink); background: rgba(179, 18, 26, .14); font-weight: 600; }
+  main { max-width: none; margin: 0; padding: 1rem 0 4rem; }
+  #list { columns: 2 25rem; column-gap: 1.5rem; }
+  #list > section { break-inside: avoid; margin: 0 0 1.5rem; }
+  #list > section.all { column-span: all; }
+  #list > section.all .card { columns: 2 25rem; column-gap: 0; }
+  #list > section.all .row { break-inside: avoid; }
+  .row { padding: .9rem 1.1rem; }
+  .desc.long { display: block; font-size: .8rem; color: rgba(163, 154, 136, .78); }
+  .more { display: none; }
+  .num input[type=range] { height: 1.6rem; }
+  .num input[type=number] { width: 6.5rem; }
+}
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="seal" aria-hidden="true">零</div>
+  <div class="hero">
+    <h1>Phantom Blade Zero</h1>
+    <p class="sub">Frame Generation <span>·</span> NG</p>
+  </div>
+</header>
+<div id="bar">
+  <span class="pill" id="p-ver">&hellip;</span>
+  <span class="pill" id="p-game">&hellip;</span>
+  <span class="pill" id="p-fps" hidden></span>
+  <span class="pill" id="p-auth">&hellip;</span>
+</div>
+<div class="wrap">
+<nav id="nav" aria-label="Sections"></nav>
+<main>
+  <div id="gate">
+    <p id="gate-text">To change settings, enter the 6-digit key. It is shown on the TV under the QR code (FGNG Settings &rarr; Phone Settings), and in web.txt in NG's folder on the console.</p>
+    <form id="gate-form"><input id="gate-code" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" placeholder="000000" aria-label="The page's key"><button>Unlock</button></form>
+  </div>
+  <div id="list"></div>
+  <section id="s-files">
+    <h2>Console</h2>
+    <div class="card">
+      <div class="acts">
+        <a class="act ghost" id="a-status" href="#" target="_blank" rel="noopener">Open status.txt</a>
+        <a class="act ghost" id="a-report" href="#">Download report.zip</a>
+        <a class="act ghost" id="a-report-prev" href="#">Download report-prev.zip</a>
+      </div>
+      <p class="desc" style="padding: 0 1rem .9rem; margin: 0">Phantom Blade Zero profile: TSR direct hook, motion-blur bypass, 60 FPS frame-step unlock. Settings are written to <b>settings.txt</b> on the console.</p>
+    </div>
+  </section>
+</main>
+</div>
+<footer id="foot"></footer>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+"use strict";
+/* the settings table of this build (switches/switches.def), put in by tools/gen_webui.py */
+const T = /*NG_SCHEMA*/{"sections":[],"rows":{},"switches":[]}/*NG_SCHEMA_END*/;
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+let key = "", auth = 0, values = {}, rows = {}, busy = 0, lost = 0;
+
+/* the PBZ page: only these rows, in this order. Add or remove names to change the page. */
+const PBZ = {
+  sections: [
+    { id: "fg", title: "Frame Generation", rows: ["enabled", "mode", "generator"] },
+    { id: "picture", title: "Picture", rows: ["hdr", "sharpen", "color"] },
+    { id: "overlay", title: "Overlay", rows: ["fps_counter"] },
+    { id: "system", title: "System", rows: ["auto_launch", "web_qr", "web", "report"] },
+  ],
+  advanced: ["anti_lag", "queue", "scenes", "hud", "ui_masks", "counter_box", "mode_now", "force_120hz", "limit_back"],
+};
+const LABELS = { mode_now: "Mode Now (live switch)", force_120hz: "Force 120 Hz Output", limit_back: "Frame Limit Back" };
+
+/* the code: from the address the QR code gave (then out of the address bar), else the one this browser kept */
+try {
+  const k = new URLSearchParams(location.search).get("k") || "";
+  if (/^[0-9]{6}$/.test(k)) { key = k; localStorage.setItem("ngk", k); history.replaceState(null, "", location.pathname); }
+  else key = localStorage.getItem("ngk") || "";
+} catch (e) { /* no storage: the code holds for this visit */ }
+
+function toast(text, bad) {
+  const t = $("toast");
+  t.textContent = text; t.className = bad ? "on bad" : "on";
+  clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ""; }, bad ? 5000 : 1800);
+}
+
+/* --- the rows --- */
+function control(s, row) {
+  const m = T.rows[s.name], opts = m && m.options;
+  const top = el("div", "top"), name = el("div", "name", m ? m.label : (LABELS[s.name] || s.name));
+  if (m) name.appendChild(el("small", "", s.name));
+  if (m && m.start) { const t = el("span", "tag", "next start"); t.title = "Takes effect at the game's next start"; name.insertBefore(t, name.querySelector("small")); }
+  const pre = el("span", "tag p", "preset"); pre.title = "Set by the preset. Change it here and your value wins."; pre.hidden = true;
+  name.insertBefore(pre, name.querySelector("small"));
+  top.appendChild(name); row.appendChild(top);
+  const short = m && m.text ? m.text : "";
+  if (short) row.appendChild(el("p", "desc", short));
+  if (s.text && s.text !== short) {
+    row.appendChild(el("p", "desc long", s.text));
+    const b = el("button", "more", "Details"); b.type = "button";
+    b.onclick = () => { b.textContent = row.classList.toggle("open") ? "Less" : "Details"; };
+    row.appendChild(b);
+  }
+  const set = (v) => change(s, v, row);
+  let show;
+  if (opts) {
+    const box = el("div", "opts"); box.setAttribute("role", "group"); box.setAttribute("aria-label", m.label);
+    const bs = opts.map(([v, label]) => { const b = el("button", "", label); b.type = "button"; b.onclick = () => set(v); box.appendChild(b); return [v, b]; });
+    row.insertBefore(box, row.children[1] || null);
+    show = (v) => bs.forEach(([o, b]) => b.setAttribute("aria-pressed", o === v ? "true" : "false"));
+  } else if (s.min === 0 && s.max === 1) {
+    const b = el("button", "sw"); b.type = "button"; b.setAttribute("role", "switch"); b.setAttribute("aria-label", m ? m.label : (LABELS[s.name] || s.name));
+    b.onclick = () => set(b.getAttribute("aria-checked") === "true" ? 0 : 1);
+    top.appendChild(b);
+    show = (v) => b.setAttribute("aria-checked", v ? "true" : "false");
+  } else {
+    const box = el("div", "num"), n = el("input"); n.type = "number"; n.min = s.min; n.max = s.max; n.step = 1; n.setAttribute("aria-label", m ? m.label : (LABELS[s.name] || s.name));
+    const span = s.max - s.min;
+    let r = null;
+    if (span <= 1000) { r = el("input"); r.type = "range"; r.min = s.min; r.max = s.max; r.step = 1; r.setAttribute("aria-label", (m ? m.label : (LABELS[s.name] || s.name)) + " slider");
+      r.oninput = () => { n.value = r.value; }; r.onchange = () => set(+r.value); box.appendChild(r); }
+    else { const dn = el("button", "", "−"), up = el("button", "", "+"); dn.type = up.type = "button";
+      dn.onclick = () => set(Math.max(s.min, +n.value - 1)); up.onclick = () => set(Math.min(s.max, +n.value + 1)); box.appendChild(dn); box.appendChild(up); }
+    n.onchange = () => { const v = Math.round(+n.value); if (Number.isFinite(v) && v >= s.min && v <= s.max) set(v); else { toast(s.min + " to " + s.max, 1); show(values[s.name]); } };
+    box.appendChild(n); row.insertBefore(box, row.children[1] || null);
+    show = (v) => { if (document.activeElement !== n) n.value = v; if (r && document.activeElement !== r) r.value = v; };
+  }
+  rows[s.name] = { show, pre, row };
+}
+
+/* the column of the sections (a wide window only): a link each, the one in view marked */
+function nav(box, title) {
+  const a = el("a", "", title); a.href = "#" + box.id; $("nav").appendChild(a);
+  a.onclick = () => { const d = box.querySelector("details"); if (d) d.open = true; };
+  if (window.IntersectionObserver) {
+    nav.in = nav.in || new Set();
+    nav.seen = nav.seen || new IntersectionObserver((es) => {
+      es.forEach((e) => { if (e.isIntersecting) nav.in.add(e.target.id); else nav.in.delete(e.target.id); });
+      const links = [...$("nav").children], at = links.find((l) => nav.in.has(l.hash.slice(1)));
+      if (at) for (const l of links) l.setAttribute("aria-current", l === at ? "true" : "false");
+    }, { rootMargin: "-20% 0px -70% 0px" });
+    nav.seen.observe(box);
+  }
+}
+
+function build() {
+  const list = $("list"), by = {};
+  T.switches.forEach((s) => { by[s.name] = s; });
+  const shown = new Set();
+  PBZ.sections.forEach((sec) => {
+    const box = el("section"), card = el("div", "card");
+    box.id = "s-" + sec.id;
+    box.appendChild(el("h2", "", sec.title));
+    sec.rows.forEach((n) => { if (!by[n]) return; const row = el("div", "row"); control(by[n], row); card.appendChild(row); shown.add(n); });
+    box.appendChild(card); list.appendChild(box); nav(box, sec.title);
+  });
+  const adv = PBZ.advanced.filter((n) => by[n]);
+  if (adv.length) {
+    const d = el("details"), sum = el("summary"), card = el("div", "card");
+    sum.appendChild(el("h2", "", "Advanced"));
+    d.appendChild(sum);
+    adv.forEach((n) => { const row = el("div", "row"); control(by[n], row); card.appendChild(row); });
+    d.appendChild(card);
+    const box = el("section", "all"); box.id = "s-advanced"; box.appendChild(d); list.appendChild(box); nav(box, "Advanced");
+  }
+  nav($("s-files"), "Console");
+  $("foot").textContent = "Phantom Blade Zero · " + shown.size + " settings + " + adv.length + " advanced · changes go to settings.txt on the console";
+}
+
+/* --- the console --- */
+const GAME = { "running": "Frame gen running", "paused": "Frame gen paused", "unlocked": "Unlocked", "waiting-for-game": "Waiting for the game",
+  "starting": "Starting", "stopped": "Stopped", "left-alone": "Game left alone" };
+const GATE = $("gate-text").textContent;
+function take(j) {
+  lost = 0;
+  auth = j.auth; values = {};
+  $("p-ver").innerHTML = ""; $("p-ver").append("FGNG ", el("b", "", j.version), j.build === "debug" ? " debug" : "");
+  $("p-game").textContent = GAME[j.game] || j.game || "?"; $("p-game").className = "pill" + (j.game === "running" ? " ok" : "");
+  const f = j.fps || [0, 0], fp = $("p-fps");
+  fp.hidden = !(j.game === "running" && f[1] > 0);
+  if (!fp.hidden) { fp.innerHTML = ""; fp.append(el("b", "", f[0].toFixed(0)), " → ", el("b", "", f[1].toFixed(0)), " fps"); }
+  const a = $("p-auth");
+  a.textContent = auth === 1 ? "Unlocked" : auth < 0 ? "Locked for a minute" : "Read only"; a.className = "pill" + (auth === 1 ? " ok" : " bad");
+  if (auth === 0 && key) { key = ""; try { localStorage.removeItem("ngk"); } catch (e) {} } /* a code that is not right is not sent again */
+  $("gate").style.display = auth === 1 ? "none" : "block";
+  $("gate-form").hidden = auth < 0;
+  $("gate-text").textContent = auth < 0 ? "Too many wrong keys. Wait a minute, then try again." : GATE;
+  $("a-status").href = auth === 1 ? "status.txt?k=" + key : "#"; $("a-report").href = auth === 1 ? "report.zip?k=" + key : "#"; $("a-report-prev").href = auth === 1 ? "report-prev.zip?k=" + key : "#";
+  for (const n in j.s) {
+    values[n] = j.s[n][0];
+    const r = rows[n];
+    if (r && !r.row.classList.contains("busy")) { r.show(j.s[n][0]); r.pre.hidden = !j.s[n][1]; }
+  }
+}
+async function ask(url, post) {
+  const r = await fetch(url, { method: post ? "POST" : "GET", cache: "no-store" });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || ("error " + r.status));
+  return j;
+}
+async function refresh() {
+  if (busy || document.hidden) return;
+  try { take(await ask("api/state" + (key ? "?k=" + key : ""))); }
+  catch (e) { if (++lost === 2) { $("p-game").textContent = "No answer from the console"; $("p-game").className = "pill bad"; } }
+}
+async function change(s, v, row) {
+  if (auth !== 1) { toast("Enter the key first", 1); $("gate-code").focus(); rows[s.name].show(values[s.name]); return; }
+  if (s.name === "web" && !v && !confirm("Turn this page off? It comes back with web=1 in settings.txt, or from the game's FGNG Settings.")) { rows[s.name].show(values[s.name]); return; }
+  busy++; row.classList.add("busy"); rows[s.name].show(v);
+  try {
+    const j = await ask("api/set?k=" + key + "&name=" + s.name + "&value=" + v, 1);
+    row.classList.remove("busy"); take(j);
+    const m = T.rows[s.name];
+    toast(m && m.start ? "Saved. It takes effect at the game's next start." : "Saved");
+    if (s.name === "web_port") setTimeout(() => { location.href = location.protocol + "//" + location.hostname + ":" + v + "/?k=" + key; }, 1500);
+  } catch (e) { row.classList.remove("busy"); rows[s.name].show(values[s.name]); toast(String(e.message || e), 1); }
+  busy--;
+}
+$("gate-form").onsubmit = (e) => {
+  e.preventDefault();
+  const k = $("gate-code").value.trim();
+  if (!/^[0-9]{6}$/.test(k)) { toast("The key has 6 digits", 1); return; }
+  key = k; try { localStorage.setItem("ngk", k); } catch (x) {}
+  refresh().then(() => { if (auth === 1) { toast("Unlocked"); $("gate-code").value = ""; } else if (auth === 0) toast("That key is not right", 1); });
+};
+for (const id of ["a-status", "a-report", "a-report-prev"]) $(id).addEventListener("click", (e) => { if (auth !== 1) { e.preventDefault(); toast("Enter the key first", 1); } });
+build(); refresh();
+setInterval(refresh, 2000);
+document.addEventListener("visibilitychange", refresh);
+</script>
+</body>
+</html>

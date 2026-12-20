@@ -1,0 +1,122 @@
+#version 450
+// post/sharpen.comp - a game frame sharpened, and its colours lifted, once: the generator then reads the result.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Sharpening is AMD FidelityFX RCAS (robust contrast-adaptive sharpening: a negative lobe on the four neighbours,
+// limited so that no channel leaves 0..1, weaker where the neighbourhood is noise). The colour step is a contrast
+// curve and a vibrance (more saturation where there is little). Strengths and presets are ps5-mvfg's.
+// The game's UI is left as it is: its pixels carry the game's mark (alpha 255, see motion/ui.glsl), and sharpened
+// text gets halos. The alpha goes through unchanged: the generator needs the mark.
+// NG_HDR=1 (passes.txt) is the variant for 10-bit display buffers (core/hdr.c): its images carry the 2_10_10_10
+// format, so it reads and writes colours as here. Their alpha has two bits and no UI mark: as ps5-mvfg (post_rcas.comp
+// with the HUD always up, his AUTO preset with HDR output) it leaves the minimap's box and the compass's box alone, and
+// its colour step is his for PQ pictures (BT.2020 weights, highlights spared). The minimap's box is the Default
+// panel's or, while the generator's HUD check holds the Large size, the Large one's (NgPost, core/post.c).
+#extension GL_GOOGLE_include_directive : require
+#include "ng_frame.glsl"
+#ifndef NG_HDR
+#define NG_HDR 0
+#endif
+#if NG_HDR
+#include "ng_hud.glsl"
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, rgba8) uniform readonly image2D src;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D dst;
+#if NG_HDR
+// POST's own block, the 10-bit pass alone (core/post.c writes it each frame; the 8-bit pass has the game's mark and
+// no such binding). large: 1 = the minimap's panel is the Large one by the HUD check of the generator that adds this
+// game frame's frames (MOTION's uihud.comp, FSR3's hud.comp: the vote on the UI layer's masks and its hold,
+// ng_hud.glsl hud_large_hold), as the CPU last read its answer; 0 = the Default one, or no answer (no generator, the
+// HUD rules off, no UI layer in use)
+layout(set = 0, binding = 3, std140) uniform NgPost {
+    uint large;
+} post;
+#endif
+
+const float RCAS_LIMIT = 0.25 - 1.0 / 16.0;
+// sw_color: 1 subtle, 2 vivid, 3 cinema
+const float VIBRANCE[4] = float[4](0.0, 0.14, 0.28, 0.10);
+const float CONTRAST[4] = float[4](0.0, 0.06, 0.12, 0.18);
+
+vec3 at(ivec2 p) { return imageLoad(src, clamp(p, ivec2(0), ng.display_size - 1)).rgb; }
+float luma(vec3 c) { return 0.5 * c.g + 0.25 * (c.r + c.b); }
+
+vec3 rcas(ivec2 p, vec3 e, float sharpness)
+{
+    const vec3 b = at(p + ivec2(0, -1)), d = at(p + ivec2(-1, 0)), f = at(p + ivec2(1, 0)), h = at(p + ivec2(0, 1));
+    const float bL = luma(b), dL = luma(d), eL = luma(e), fL = luma(f), hL = luma(h);
+    // noise: the centre far from its neighbours' mean, against the range around it
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    nz = clamp(abs(nz) / max(max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL), 1e-5), 0.0, 1.0);
+    nz = 1.0 - 0.5 * nz;
+    const vec3 mn = min(min(min(b, d), min(f, h)), e), mx = max(max(max(b, d), max(f, h)), e);
+    // the largest lobe that keeps every channel inside 0..1
+    const vec3 hit = min(mn / max(4.0 * mx, vec3(1e-5)), (vec3(1.0) - mx) / max(4.0 * (vec3(1.0) - mn), vec3(1e-5)));
+    const float lobe = -min(min(hit.r, min(hit.g, hit.b)), RCAS_LIMIT) * sharpness * nz;
+    return clamp((e + lobe * (b + d + f + h)) / (1.0 + 4.0 * lobe), vec3(0.0), vec3(1.0));
+}
+
+#if NG_HDR
+// ps5-mvfg's colour step for PQ pictures: the contrast curve rolls off above ~400 nits, vibrance spares highlights
+vec3 colour(vec3 c, float contrast, float vibrance)
+{
+    const vec3 W = vec3(0.2627, 0.6780, 0.0593);
+    float l = dot(c, W);
+    if (contrast > 0.0) {
+        const float hi = clamp((0.82 - l) * 3.3333, 0.0, 1.0);
+        c = clamp(c + (contrast * hi) * c * (1.0 - c) * (c - 0.44) * 3.5, vec3(0.0), vec3(1.0));
+        l = dot(c, W);
+    }
+    if (vibrance > 0.0) {
+        const float range = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        const float amount = vibrance * (1.0 - range) * clamp((0.86 - l) * 3.5, 0.0, 1.0);
+        c = clamp(mix(vec3(l), c, 1.0 + amount), vec3(0.0), vec3(1.0));
+    }
+    return c;
+}
+
+// the HUD that is always up with 10-bit buffers: the minimap's box and the compass's (3840 x 2160 places, scaled).
+// The minimap's box by the panel's size (the game's Minimap Size): there is no mark to tell it by here, so it is the
+// size the generator's HUD rules use, the HUD check's held vote (post.large; the box: ng_hud.glsl hud_post_map).
+// Without an answer the Default panel's box, as before: a Large panel's part beyond it is then sharpened, the same
+// in every frame
+bool hud_kept(ivec2 p)
+{
+    const vec2 q = vec2(p) * (2160.0 / float(ng.display_size.y));
+    return hud_post_map(q.x, q.y, post.large != 0u) || (q.x >= 1320.0 && q.x < 2520.0 && q.y >= 30.0 && q.y < 170.0);
+}
+#else
+vec3 colour(vec3 c, float contrast, float vibrance)
+{
+    if (contrast > 0.0)
+        c = clamp(c + contrast * c * (1.0 - c) * (c - 0.5) * 4.0, vec3(0.0), vec3(1.0));
+    if (vibrance > 0.0) {
+        const float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        const float range = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        c = clamp(mix(vec3(l), c, 1.0 + vibrance * (1.0 - range)), vec3(0.0), vec3(1.0));
+    }
+    return c;
+}
+#endif
+
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ng.display_size)))
+        return;
+    const vec4 centre = imageLoad(src, p);
+    vec3 c = centre.rgb;
+    const float sharpness = float(ng.sw_sharpen) * 0.01;
+#if NG_HDR
+    if (sharpness > 0.0 && !hud_kept(p))
+#else
+    if (sharpness > 0.0 && centre.a < 220.0 / 255.0)
+#endif
+        c = rcas(p, c, sharpness);
+    const int preset = clamp(ng.sw_color, 0, 3);
+    if (preset != 0)
+        c = colour(c, CONTRAST[preset], VIBRANCE[preset]);
+    imageStore(dst, p, vec4(c, centre.a));
+}
