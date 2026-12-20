@@ -44,6 +44,9 @@ struct ng_screen_seen {
     uint32_t added;             /* frames added to each frame of the game as last shown, 0 = none yet */
     uint64_t vblank;            /* the display frame the core runs on (vblank_ticks): the measure, or 119.88 Hz */
     uint32_t shown, mix;        /* frames of the game shown with NG's (show_flips), and of them with the mix only (mix_frames) */
+    int upscaler_hooked;        /* status.txt upscaler_hooked=: the upscaler's entry points at NG's blob */
+    uint32_t fsr3_state;        /* status.txt fsr3=state */
+    uint64_t motion_memory;     /* status.txt motion_memory=: the generator's work memory */
     int32_t rate_found;         /* the flips' rate found (-1 = not measured) and the one NG set (rate_asked) */
     uint32_t rate_asked;
     int rate_other;             /* 1 = found, and not NG's (common/ng_inject.h ng_rate_live) */

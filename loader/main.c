@@ -765,7 +765,7 @@ static void told_seen(const struct ng_inject_result *res)
 }
 
 /* What the core found of the display and the output (struct ng_shared), for loader/screen.c */
-static void screen_seen(const struct ng_shared *p)
+static void screen_seen(const struct ng_shared *p, const struct ng_inject_result *res)
 {
     struct ng_screen_seen *v = &screen.seen;
     v->tsc_hz = p->tsc_hz, v->measured = p->vblank_measured, v->wait[0] = p->vblank_wait[0], v->wait[1] = p->vblank_wait[1];
@@ -775,6 +775,8 @@ static void screen_seen(const struct ng_shared *p)
     v->flip_min = p->flip_check_min, v->flip_mode = p->flip_mode;
     v->mode_live = p->mode_live, v->added = p->added_per_frame;
     v->vblank = p->vblank_ticks, v->shown = p->show_flips, v->mix = p->mix_frames;
+    v->upscaler_hooked = res ? res->apply_hooked : 0;
+    v->fsr3_state = p->fsr3_state, v->motion_memory = p->motion_bytes;
     v->rate_found = p->rate_found, v->rate_asked = p->rate_asked, v->floor_fps = p->grid_floor_fps;
     ng_rate_live(p, &v->rate_other);
     /* the function is looked up only with output_read=1 at the probe (loader/inject.c); a TUNE switch: in both builds */
@@ -1026,7 +1028,7 @@ static int tick(struct ng_inject_result *res, struct ng_cfg *cfg)
      * start's mode, not the settings sent to it at each tick). With mode_now=1 a change the core applied while the game
      * runs changes them, in mode_change alone */
     screen.display_ms = p->vblank_ticks && p->tsc_hz ? (double)p->vblank_ticks * 1000.0 / (double)p->tsc_hz : 0.0;
-    screen_seen(p);
+    screen_seen(p, res);
     hz_question(p, cfg); /* before mode_change: a change to a 120 Hz mode waits for the screen's answer */
     mode_change(p, cfg);
     restart_step(cfg);

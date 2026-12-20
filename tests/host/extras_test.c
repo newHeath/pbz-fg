@@ -1557,10 +1557,11 @@ static void test_added(void)
     s.force = 1, s.seen.forced = 0, s.seen.flip_check = 2;
     /* the mix in the generator's place: one added */
     s.seen.added = 1, s.seen.mix = 30;
+    s.seen.upscaler_hooked = 1, s.seen.fsr3_state = 0, s.seen.motion_memory = 0;
     EXPECT(ng_screen_added(line, sizeof line, &s, &head) > 0 && head == NG_ADDED_MIX &&
            !strcmp(line, "added_why=40 to 120 adds 1 frame, not 2: the last frame of the game had the mix, none of the "
-                         "generator's (30 of 100 frames of the game so far; why the generator made none: upscaler_hooked=, "
-                         "fsr3=, motion_memory=)\n"));
+                         "generator's (30 of 100 frames of the game so far; why the generator made none: upscaler_hooked=1, "
+                         "fsr3=state 0, motion_memory=0)\n"));
     /* the flips' rate not NG's (common/ng_inject.h ng_rate_live: rate_other), worded as a measure */
     s.seen.added = 2, s.seen.rate_found = 1, s.seen.rate_asked = 0, s.seen.rate_other = 1;
     EXPECT(ng_screen_added(line, sizeof line, &s, &head) > 0 && head == NG_ADDED_RATE &&
