@@ -8,9 +8,6 @@ body:
         Search for an existing report first. If the same issue is already open, add new evidence there.
         Test reports with and without visible issues are both useful.
 
-        **ShadowMount+ (or another `/data` mount) must be loaded before the game.** Without it the game
-        process cannot read `/data/ps5-fg-ng/core.img`, and frame generation will not start.
-
         **Attach `/data/ps5-fg-ng/report.zip`.** It is written automatically at the end of every game,
         whether it crashed or not. If you test more than one mode, copy `report.zip` after each run;
         the previous one is kept as `report-prev.zip`.
@@ -20,19 +17,6 @@ body:
     attributes:
       label: Console, firmware and game version
       placeholder: "Base PS5 / PS5 Slim / PS5 Pro, firmware 13.60, PPSA34579 01.304.642"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: shadowmount
-    attributes:
-      label: ShadowMount+ / /data mount
-      description: Is ShadowMount+ (or another payload that mounts /data) loaded before the game starts?
-      options:
-        - "Yes — ShadowMount+"
-        - "Yes — another /data mount"
-        - "No"
-        - "Not sure"
     validations:
       required: true
 
