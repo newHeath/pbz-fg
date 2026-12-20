@@ -38,6 +38,8 @@ Tested on a base PS5 / PS5 Slim, firmware 13.60, Phantom Blade Zero 01.304.642, 
 - Base PS5 or PS5 Slim (tested). Quality graphics mode, in-game Motion Blur = **Off**.
 - 10-bit/HDR output. `hdr` defaults to `1` for PBZ.
 - `elfldr` on port 9021 and FTP on port 2121.
+- **ShadowMount+** (or an equivalent `/data` mount payload) loaded before the game. Without it the
+  game process cannot read `/data/ps5-fg-ng/core.img` and the core will not start.
 
 ## Install
 
