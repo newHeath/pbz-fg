@@ -90,6 +90,9 @@ static volatile uint32_t snap_count_set; /* the set the last of them used */
 static uint64_t snap_used, seen_calls;
 static uint32_t had_snapshot;            /* the frame before had one, in the slot before */
 static uint32_t frame_no, barrier_no;
+static uint32_t flip_words[16];          /* PBZ: the apply words at the flip, held for motion_ready after the grid waits */
+static uint64_t flip_words_frame;
+static int flip_words_ok;
 
 /* this frame's plan, from motion_ready to motion_emit */
 static struct pass {
@@ -420,6 +423,8 @@ int motion_flip_snapshot(struct cb_head *cb)
         return 0;
     if (!snap_take())
         return 0;
+    uint32_t apply_words[16];
+    const int apply_ok = ng_apply_words(a, apply_words);
     const uint32_t slot = (uint32_t)(snap_count % SLOTS);
     uint32_t words[NG_DISPATCH_MAX_WORDS];
     struct ng_words w = { words, words + NG_DISPATCH_MAX_WORDS, 0 };
@@ -433,6 +438,11 @@ int motion_flip_snapshot(struct cb_head *cb)
     snap_count_set = set;
     snap_count++;
     g->snaps++;
+    if (apply_ok) {
+        copy(flip_words, apply_words, sizeof flip_words);
+        flip_words_frame = g->flips;
+        flip_words_ok = 1;
+    }
     return 1;
 }
 
@@ -558,7 +568,13 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
 
     /* what the game's upscaler was given this frame; a change: the other set */
     uint32_t words[16];
-    const int described = ng_apply_words(a, words); /* one call's words, never a mix of two (common/ng_apply.h) */
+    int described;
+    if (flip_words_ok && flip_words_frame == g->flips) { /* PBZ: the words at the flip, before the grid waits let the next frame write them */
+        copy(words, flip_words, sizeof words);
+        described = 1;
+    } else {
+        described = ng_apply_words(a, words); /* one call's words, never a mix of two (common/ng_apply.h) */
+    }
     int same = snap_set <= 1;
     for (uint32_t i = 0; i < 16; i++)
         same = same && words[i] == snap_words[i];
