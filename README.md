@@ -2,7 +2,7 @@
 
 > **Notice**
 >
-> - Latest `.elf` builds and release notes are hosted on the [Releases page](https://github.com/newHeath/pbz-fg/releases) and are not committed directly to source branches.
+> - Latest `.elf` builds and release notes are hosted on the [Releases page](https://github.com/newHeath/pbz-fg/releases).
 > - Active development, issues, and updates for this PBZ port are maintained at [newHeath/pbz-fg](https://github.com/newHeath/pbz-fg).
 > - This port is based on Swordpdf's [ps5-fgng](https://github.com/Swordpdf/ps5-fgng).
 
