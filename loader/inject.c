@@ -1342,33 +1342,43 @@ look:
         }
         if (set_rate)
             ng_bb_nosync("launch: sceVideoOutSetFlipRate at %#llx", (unsigned long long)set_rate);
-        /* force 120 Hz after the prologue, at the mode-consuming mov rdx,r13 (fn+0x4c): a 5-byte jump to a cave in the
-         * game's padding that moves edx=15, restores the other args and calls the internal function. The system library is
-         * shared/persistent, so restore the system code's 11 bytes at each launch before the new trampoline goes in. */
-        static const uint8_t orig11[11] = { 0x4c, 0x89, 0xea, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
-        const uint64_t fn = l.fn_configure_output;
-        const uint64_t cave_at = (base + game->pad_hi - 0x40) & ~15ull; /* the end of the code padding, clear of the stubs */
-        if (cave_at + 0x20 <= base + game->pad_hi) {
-            static const uint8_t head[13] = { 0xba, 0x0f, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
-            uint8_t cave[18], patch[11];
-            const int32_t back_rel = (int32_t)((int64_t)(fn + 0x57) - (int64_t)(cave_at + 18));
-            const int32_t to_cave = (int32_t)((int64_t)cave_at - (int64_t)(fn + 0x4c + 5));
-            memcpy(cave, head, sizeof head);
-            cave[13] = 0xe9;
-            memcpy(cave + 14, &back_rel, 4);
-            patch[0] = 0xe9;
-            memcpy(patch + 1, &to_cave, 4);
-            memset(patch + 5, 0x90, 6);
-            (void)wr(pid, fn + 0x4c, orig11, sizeof orig11); /* clear a previous game's trampoline in the shared library */
-            if (wr(pid, cave_at, cave, sizeof cave) == 0 && wr(pid, fn + 0x4c, patch, sizeof patch) == 0)
-                ng_bb_nosync("launch: forced 120 Hz after the prologue at %#llx (cave %#llx)",
-                             (unsigned long long)fn, (unsigned long long)cave_at);
-            else
-                ng_bb_nosync("launch: could not write the 120 Hz trampoline at %#llx (cave %#llx)",
-                             (unsigned long long)fn, (unsigned long long)cave_at);
-        } else {
-            ng_bb_nosync("launch: no room for the 120 Hz cave after the padstub (cave %#llx, pad end %#llx)",
-                         (unsigned long long)cave_at, (unsigned long long)(base + game->pad_hi));
+        /* force 120 Hz after the prologue, at the mode-consuming mov rdx,r13 (fn+0x4c): only when a 120 Hz mode is
+         * requested, and only if the bytes at fn+0x4c match the expected FW 13.60 sequence (or an earlier NG jump to
+         * this same cave). The system library is shared/persistent across launches, so never write blindly on other
+         * firmwares. */
+        if (hz120) {
+            static const uint8_t orig11[11] = { 0x4c, 0x89, 0xea, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
+            const uint64_t fn = l.fn_configure_output;
+            const uint64_t cave_at = (base + game->pad_hi - 0x40) & ~15ull; /* the end of the code padding, clear of the stubs */
+            if (cave_at + 0x20 <= base + game->pad_hi) {
+                static const uint8_t head[13] = { 0xba, 0x0f, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
+                uint8_t have[11], cave[18], patch[11];
+                const int32_t back_rel = (int32_t)((int64_t)(fn + 0x57) - (int64_t)(cave_at + 18));
+                const int32_t to_cave = (int32_t)((int64_t)cave_at - (int64_t)(fn + 0x4c + 5));
+                memcpy(cave, head, sizeof head);
+                cave[13] = 0xe9;
+                memcpy(cave + 14, &back_rel, 4);
+                patch[0] = 0xe9;
+                memcpy(patch + 1, &to_cave, 4);
+                memset(patch + 5, 0x90, 6);
+                if (rd(pid, fn + 0x4c, have, sizeof have) != 0) {
+                    ng_bb_nosync("launch: could not read %#llx+0x4c; 120 Hz trampoline skipped",
+                                 (unsigned long long)fn);
+                } else if (memcmp(have, orig11, sizeof orig11) != 0 && memcmp(have, patch, sizeof patch) != 0) {
+                    ng_bb_nosync("launch: %#llx+0x4c bytes %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x do not match; 120 Hz trampoline skipped",
+                                 (unsigned long long)fn, have[0], have[1], have[2], have[3], have[4], have[5], have[6],
+                                 have[7], have[8], have[9], have[10]);
+                } else if (wr(pid, cave_at, cave, sizeof cave) == 0 && wr(pid, fn + 0x4c, patch, sizeof patch) == 0) {
+                    ng_bb_nosync("launch: forced 120 Hz after the prologue at %#llx (cave %#llx)",
+                                 (unsigned long long)fn, (unsigned long long)cave_at);
+                } else {
+                    ng_bb_nosync("launch: could not write the 120 Hz trampoline at %#llx (cave %#llx)",
+                                 (unsigned long long)fn, (unsigned long long)cave_at);
+                }
+            } else {
+                ng_bb_nosync("launch: no room for the 120 Hz cave after the padstub (cave %#llx, pad end %#llx)",
+                             (unsigned long long)cave_at, (unsigned long long)(base + game->pad_hi));
+            }
         }
     }
     uint64_t now = 0;
