@@ -1,5 +1,11 @@
 # Phantom Blade Zero — PBZ-FG v0.4 (FGNG port)
 
+> **Notice**
+>
+> - Latest `.elf` builds and release notes are hosted on the [Releases page](https://github.com/newHeath/pbz-fg/releases) and are not committed directly to source branches.
+> - Active development, issues, and updates for this PBZ port are maintained at [newHeath/pbz-fg](https://github.com/newHeath/pbz-fg).
+> - This port is based on Swordpdf's [ps5-fgng](https://github.com/Swordpdf/ps5-fgng).
+
 PBZ-FG v0.4 is Phantom Blade Zero on **FrameGen NextGeneration (FGNG)**. It keeps
 **MOTION as the default and preferred generator** and adds FGNG's **FSR3** as an optional second
 generator. FSR3 is AMD FidelityFX FSR 3.1 via FGNG.
