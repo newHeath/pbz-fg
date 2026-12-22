@@ -1746,6 +1746,11 @@ static int cvar_set(pid_t pid, uint64_t object, uint32_t bits, uint64_t *shadow_
 /* the upscaler's direct call: patch the call, the two CreateTexture calls, the motion-blur branch and the CVars */
 static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
 {
+    if (access("/data/ps5-fg-ng/pbz-no-direct", F_OK) == 0) {
+        ng_bb_nosync("probe: PBZ direct skipped (/data/ps5-fg-ng/pbz-no-direct)");
+        return 0;
+    }
+    const int no_cvars = access("/data/ps5-fg-ng/pbz-no-cvars", F_OK) == 0;
     const struct ng_game *const game = h->game;
     const pid_t pid = h->pid;
     const uint64_t call_site = h->base + game->direct.call;
@@ -1790,7 +1795,7 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         return 0;
     }
     uint8_t now[5];
-    int wrote_call = 0, wrote_depth = 0, wrote_motion = 0, wrote_branch = !game->direct.branch_at;
+    int wrote_call = 0, wrote_depth = 0, wrote_motion = 0, wrote_branch = !game->direct.branch_at || no_cvars;
     call_enc(call_site, h->apply_stub_at, now);
     if (wr(pid, call_site, now, 5) == 0)
         wrote_call = 1;
@@ -1800,7 +1805,7 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
     call_enc(motion_site, h->apply_stub_at + motion_off, now);
     if (wrote_depth && wr(pid, motion_site, now, 5) == 0)
         wrote_motion = 1;
-    if (wrote_motion && game->direct.branch_at &&
+    if (!no_cvars && wrote_motion && game->direct.branch_at &&
         wr(pid, h->base + game->direct.branch_at, game->direct.branch_now, 2) == 0)
         wrote_branch = 1;
     if (!wrote_call || !wrote_depth || !wrote_motion || !wrote_branch) {
@@ -1843,14 +1848,14 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
                                       game->direct.cvar_vsync };
     for (int i = 0; i < 7; i++) {
         h->apply_cvar_on[i] = -1;
-        if (cvar_object[i])
+        if (!no_cvars && cvar_object[i])
             h->apply_cvar_on[i] = cvar_set(pid, h->base + cvar_object[i], cvar_value[i], &h->apply_cvar_shadow[i],
                                            h->apply_cvar_was[i]);
-        if (cvar_object[i] && h->apply_cvar_on[i] < 0)
+        if (!no_cvars && cvar_object[i] && h->apply_cvar_on[i] < 0)
             ng_bb_nosync("probe: PBZ direct: CVar %d at %#llx was not set", i, (unsigned long long)(h->base + cvar_object[i]));
     }
     h->apply_transient_on = 0;
-    if (game->direct.cvar_rdg_transient) {
+    if (!no_cvars && game->direct.cvar_rdg_transient) {
         uint32_t was = 0;
         if (rd(pid, h->base + game->direct.cvar_rdg_transient, &was, 4) == 0) {
             const uint32_t zero = 0;
@@ -1863,6 +1868,8 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
             ng_bb_nosync("probe: PBZ direct: r.RDG.TransientAllocator at %#llx was not set",
                          (unsigned long long)(h->base + game->direct.cvar_rdg_transient));
     }
+    if (no_cvars)
+        ng_bb_nosync("probe: PBZ direct: branch/CVars skipped (/data/ps5-fg-ng/pbz-no-cvars)");
     memcpy(h->apply_call_was, call_was, 5);
     memcpy(h->apply_depth_was, depth_was, 5);
     memcpy(h->apply_motion_was, motion_was, 5);
