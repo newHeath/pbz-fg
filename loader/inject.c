@@ -1841,11 +1841,12 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         }
         return 0;
     }
-    const uint32_t cvar_value[7] = { 0u, 0u, 0xbf800000u, 3500u, 0u, 1u, 1u }; /* async 0, MB amount 0, MB max -1, RT pool 3500, t.MaxFPS 0, rhi.SyncInterval 1, r.VSync 1 */
+    const uint32_t cvar_value[7] = { 0u, 0u, 0xbf800000u, 3500u, 0u, 1u, 1u }; /* async 0, MB amount 0, MB max -1, RT pool 3500 (skipped), t.MaxFPS 0, rhi.SyncInterval 1, r.VSync 1 */
     const uint32_t cvar_object[7] = { game->direct.cvar_tsr_async, game->direct.cvar_mb_amount,
-                                      game->direct.cvar_mb_max, game->direct.cvar_rt_pool,
+                                      game->direct.cvar_mb_max, 0u /* r.RenderTargetPoolMin left at stock to avoid FrameBuffer OOM */,
                                       game->direct.cvar_maxfps, game->direct.cvar_sync_interval,
                                       game->direct.cvar_vsync };
+    const int keep_transient = access("/data/ps5-fg-ng/pbz-keep-transient", F_OK) == 0;
     for (int i = 0; i < 7; i++) {
         h->apply_cvar_on[i] = -1;
         if (!no_cvars && cvar_object[i])
@@ -1854,8 +1855,10 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         if (!no_cvars && cvar_object[i] && h->apply_cvar_on[i] < 0)
             ng_bb_nosync("probe: PBZ direct: CVar %d at %#llx was not set", i, (unsigned long long)(h->base + cvar_object[i]));
     }
+    if (!no_cvars)
+        ng_bb_nosync("probe: PBZ direct: r.RenderTargetPoolMin left at stock");
     h->apply_transient_on = 0;
-    if (!no_cvars && game->direct.cvar_rdg_transient) {
+    if (!no_cvars && !keep_transient && game->direct.cvar_rdg_transient) {
         uint32_t was = 0;
         if (rd(pid, h->base + game->direct.cvar_rdg_transient, &was, 4) == 0) {
             const uint32_t zero = 0;
@@ -1868,6 +1871,8 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
             ng_bb_nosync("probe: PBZ direct: r.RDG.TransientAllocator at %#llx was not set",
                          (unsigned long long)(h->base + game->direct.cvar_rdg_transient));
     }
+    if (!no_cvars && keep_transient)
+        ng_bb_nosync("probe: PBZ direct: r.RDG.TransientAllocator left at stock (/data/ps5-fg-ng/pbz-keep-transient)");
     if (no_cvars)
         ng_bb_nosync("probe: PBZ direct: branch/CVars skipped (/data/ps5-fg-ng/pbz-no-cvars)");
     memcpy(h->apply_call_was, call_was, 5);
