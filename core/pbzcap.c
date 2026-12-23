@@ -59,6 +59,8 @@ void *PBZCAP_ENTRY(void *gb, const void *desc, const uint16_t *name, uint32_t fl
 #else
     tex = ((create_fn)fn)(gb, desc, name, flags | 1u);
 #endif
+    if (tex)
+        *((volatile uint8_t *)tex + 25) |= 0x10u; /* FRDGResource::bForceNonTransient (keeps only this texture pooled) */
     struct ng_apply *p = block();
     p->object[PBZCAP_APPLY] = (uint64_t)(uintptr_t)tex;
     p->pbz_hits[PBZCAP_SLOT]++;
