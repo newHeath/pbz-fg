@@ -23,6 +23,11 @@ expansion, Motion Blur Off finding) was carried forward from the v0.3 project.
 - **The PBZ-FG project** — Phantom Blade Zero reverse engineering, RDG hooks, dynamic velocity
   scale, Motion Blur Off finding, notifications, and the v0.3/v0.4 releases.
 
+## Testers
+
+- **`@xRideyohh`** — Base PS5 (firmware 5.50) testing, `klog` captures, and verification of the
+  `v0.4.1` crash fixes ([#2](https://github.com/newHeath/pbz-fg/issues/2)).
+
 ## Game and platform
 
 - *Phantom Blade Zero* is the property of its developers and publishers.
