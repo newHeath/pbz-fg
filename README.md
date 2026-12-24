@@ -1,4 +1,4 @@
-# Phantom Blade Zero — PBZ-FG v0.4 (FGNG port)
+# Phantom Blade Zero — PBZ-FG v0.4.1 (FGNG port)
 
 > **Notice**
 >
@@ -6,7 +6,7 @@
 > - Active development, issues, and updates for this PBZ port are maintained at [newHeath/pbz-fg](https://github.com/newHeath/pbz-fg).
 > - This port is based on Swordpdf's [ps5-fgng](https://github.com/Swordpdf/ps5-fgng).
 
-PBZ-FG v0.4 is Phantom Blade Zero on **FrameGen NextGeneration (FGNG)**. It keeps
+PBZ-FG v0.4.1 is Phantom Blade Zero on **FrameGen NextGeneration (FGNG)**. It keeps
 **MOTION as the default and preferred generator** and adds FGNG's **FSR3** as an optional second
 generator. FSR3 is AMD FidelityFX FSR 3.1 via FGNG.
 
@@ -25,7 +25,7 @@ Tested on a base PS5 (firmware 5.50) and base PS5 / PS5 Slim (firmware 13.60), P
 - TSR descriptors: `ClosestDepthTexture` 2720 x 1532, format 29; `VelocityFlatten` 2720 x 1534,
   format 36.
 
-## What is in v0.4
+## What is in v0.4.1
 
 - All v0.4 MOTION functionality: PBZ direct TSR hook; CreateTexture capture; T# extraction at the
   flip with pointer validation and RHI refcount pinning; PBZ flip/DCB snapshot insertion; four
@@ -50,7 +50,7 @@ Tested on a base PS5 (firmware 5.50) and base PS5 / PS5 Slim (firmware 13.60), P
 ## Install
 
 1. **Close Phantom Blade Zero first.** Send the loader while the game is closed.
-2. Send `pbz-fg-v0.4.elf` to port 9021. The loader stays resident.
+2. Send `pbz-fg-v0.4.1.elf` to port 9021. The loader stays resident.
 3. The included `settings.txt` has the tested default (`hdr=1`, `fps_counter=1`, generator
    unset = MOTION). Copy it to `/data/ps5-fg-ng/settings.txt` if you want the same layout.
 4. Launch Phantom Blade Zero, set Quality mode and Motion Blur Off, and enter gameplay. The
@@ -92,7 +92,7 @@ the preferred/default option.
 
 ## Files
 
-- `pbz-fg-v0.4.elf` — the FGNG resident loader, version 0.4.1.
+- `pbz-fg-v0.4.1.elf` — the FGNG resident loader, version 0.4.1.
 - `settings.txt` — the tested PBZ default settings (MOTION default).
 - `ps5-fgng-v0.4-src.tar.gz` — the PBZ-only source snapshot.
 - `README.md`, `V0.4-RELEASE-NOTES.md`, `SOURCE.md`, `CREDITS.md`, `LICENSE`,
