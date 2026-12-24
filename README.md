@@ -10,8 +10,8 @@ PBZ-FG v0.4 is Phantom Blade Zero on **FrameGen NextGeneration (FGNG)**. It keep
 **MOTION as the default and preferred generator** and adds FGNG's **FSR3** as an optional second
 generator. FSR3 is AMD FidelityFX FSR 3.1 via FGNG.
 
-Tested on a base PS5 / PS5 Slim, firmware 13.60, Phantom Blade Zero 01.304.642, Quality mode,
-4K, 10-bit output.
+Tested on a base PS5 (firmware 5.50) and base PS5 / PS5 Slim (firmware 13.60), Phantom Blade Zero
+01.304.642, Quality mode, 4K, 10-bit output.
 
 ## Verified results
 
