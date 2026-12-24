@@ -33,7 +33,7 @@ struct ng_apply {
     volatile uint64_t fn_after; /* C  0, or the core's function the blob calls after the game's own, with this block
                                  *    and the render thread's context (see core/motion.c, the snapshot) */
     volatile uint32_t busy;     /* A  not 0 while the blob may be inside fn_after */
-    volatile uint32_t pad2;
+    volatile uint32_t pbz_diag; /* C  PBZ extract status: b0..7 depth, b8..15 motion, b16..31 last fmt */
     /* camera cuts (core/scene.c), the game's own test as ps5-mvfg makes it (Sword, mvview.inc): a new history when
      * the byte `cut` is set, or when the field of view moved more than the upscaler's limit from its last one. The
      * last one is read before the game's function overwrites it; the blob has no floating point, the core compares */
@@ -43,7 +43,7 @@ struct ng_apply {
     volatile uint32_t fov_limit; /* A  the upscaler's limit for a jump of it, the bits of a float */
     uint64_t fov_object;        /* L  the upscaler object that keeps those two, 0 = none (no field of view test) */
     uint32_t fov_last;          /* L  their place in it: the last field of view, the limit 4 bytes on */
-    uint32_t pad3;
+    volatile uint32_t pbz_diag_dim; /* C  PBZ extract last seen (width << 16) | height on mismatch */
     /* the texture LOD bias below the output (ps5-mvfg's Texture detail AUTO, by Sword: m3b3/lod_bias.inc). The game's
      * apply reads the mode in its object at each call: 0 no bias, 1 one made from the render and output widths, 2 a
      * value of its own; when the bias changes it re-makes its samplers itself. With lod_want the blob writes 1 right

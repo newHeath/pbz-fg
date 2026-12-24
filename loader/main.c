@@ -56,7 +56,7 @@ uint64_t sceKernelGetTscFrequency(void);
 #define NG_SCREEN_MEASURE_WAIT_MS 120000 /* the longest a notification waits for the display measure once the waits after
                                           * the launch are over (screen_wait_end) */
 #define NG_MVFG_DIR "/data/ps5-fg" /* ps5-mvfg's folder: its lock files are read (loader/life.c), nothing else */
-#define NG_VERSION  "0.4"
+#define NG_VERSION  "0.4.1"
 #define NG_LAUNCH_WAIT_S 600u
 
 #ifdef NG_DEBUG_BUILD
@@ -530,6 +530,16 @@ static int write_status(const char *state, int code)
                       (unsigned long long)r.apply.calls, r.apply.cut, r.apply.fov);
         for (int i = 0; i < NG_APPLY_IMAGES; i++)
             n += image_line(text + n, sizeof text - (size_t)n, names[i], &r.apply, i);
+        if (r.apply.pbz_diag) {
+            static const char *const why_s[9] = { "none", "ok", "rdg_vq", "rhi_vq", "no_tsharp", "bad_base", "bad_dims", "bad_fmt", "no_vq" };
+            const unsigned dw = r.apply.pbz_diag & 0xffu, mw = (r.apply.pbz_diag >> 8) & 0xffu;
+            const unsigned fmt = r.apply.pbz_diag >> 16;
+            const unsigned dim = r.apply.pbz_diag_dim;
+            n += snprintf(text + n, sizeof text - (size_t)n,
+                          "pbz_extract=depth:%s motion:%s last_fmt=%u last_size=%ux%u\n",
+                          dw < 9u ? why_s[dw] : "?", mw < 9u ? why_s[mw] : "?",
+                          fmt, dim >> 16, dim & 0xffffu);
+        }
         /* scene changes (core/scene.c): frames of the game counted, and what their added frames became */
         n += snprintf(text + n, sizeof text - (size_t)n,
                       "scenes=%d cuts_seen=%u by_field_of_view=%u stale_frames_seen=%u replaced_by_nearer=%u replaced_by_mix=%u\n"
@@ -765,7 +775,7 @@ static void told_seen(const struct ng_inject_result *res)
 }
 
 /* What the core found of the display and the output (struct ng_shared), for loader/screen.c */
-static void screen_seen(const struct ng_shared *p)
+static void screen_seen(const struct ng_shared *p, const struct ng_inject_result *res)
 {
     struct ng_screen_seen *v = &screen.seen;
     v->tsc_hz = p->tsc_hz, v->measured = p->vblank_measured, v->wait[0] = p->vblank_wait[0], v->wait[1] = p->vblank_wait[1];
@@ -775,6 +785,8 @@ static void screen_seen(const struct ng_shared *p)
     v->flip_min = p->flip_check_min, v->flip_mode = p->flip_mode;
     v->mode_live = p->mode_live, v->added = p->added_per_frame;
     v->vblank = p->vblank_ticks, v->shown = p->show_flips, v->mix = p->mix_frames;
+    v->upscaler_hooked = res ? res->apply_hooked : 0;
+    v->fsr3_state = p->fsr3_state, v->motion_memory = p->motion_bytes;
     v->rate_found = p->rate_found, v->rate_asked = p->rate_asked, v->floor_fps = p->grid_floor_fps;
     ng_rate_live(p, &v->rate_other);
     /* the function is looked up only with output_read=1 at the probe (loader/inject.c); a TUNE switch: in both builds */
@@ -1026,7 +1038,7 @@ static int tick(struct ng_inject_result *res, struct ng_cfg *cfg)
      * start's mode, not the settings sent to it at each tick). With mode_now=1 a change the core applied while the game
      * runs changes them, in mode_change alone */
     screen.display_ms = p->vblank_ticks && p->tsc_hz ? (double)p->vblank_ticks * 1000.0 / (double)p->tsc_hz : 0.0;
-    screen_seen(p);
+    screen_seen(p, res);
     hz_question(p, cfg); /* before mode_change: a change to a 120 Hz mode waits for the screen's answer */
     mode_change(p, cfg);
     restart_step(cfg);

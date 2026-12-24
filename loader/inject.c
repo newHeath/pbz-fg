@@ -1342,33 +1342,43 @@ look:
         }
         if (set_rate)
             ng_bb_nosync("launch: sceVideoOutSetFlipRate at %#llx", (unsigned long long)set_rate);
-        /* force 120 Hz after the prologue, at the mode-consuming mov rdx,r13 (fn+0x4c): a 5-byte jump to a cave in the
-         * game's padding that moves edx=15, restores the other args and calls the internal function. The system library is
-         * shared/persistent, so restore the system code's 11 bytes at each launch before the new trampoline goes in. */
-        static const uint8_t orig11[11] = { 0x4c, 0x89, 0xea, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
-        const uint64_t fn = l.fn_configure_output;
-        const uint64_t cave_at = (base + game->pad_hi - 0x40) & ~15ull; /* the end of the code padding, clear of the stubs */
-        if (cave_at + 0x20 <= base + game->pad_hi) {
-            static const uint8_t head[13] = { 0xba, 0x0f, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
-            uint8_t cave[18], patch[11];
-            const int32_t back_rel = (int32_t)((int64_t)(fn + 0x57) - (int64_t)(cave_at + 18));
-            const int32_t to_cave = (int32_t)((int64_t)cave_at - (int64_t)(fn + 0x4c + 5));
-            memcpy(cave, head, sizeof head);
-            cave[13] = 0xe9;
-            memcpy(cave + 14, &back_rel, 4);
-            patch[0] = 0xe9;
-            memcpy(patch + 1, &to_cave, 4);
-            memset(patch + 5, 0x90, 6);
-            (void)wr(pid, fn + 0x4c, orig11, sizeof orig11); /* clear a previous game's trampoline in the shared library */
-            if (wr(pid, cave_at, cave, sizeof cave) == 0 && wr(pid, fn + 0x4c, patch, sizeof patch) == 0)
-                ng_bb_nosync("launch: forced 120 Hz after the prologue at %#llx (cave %#llx)",
-                             (unsigned long long)fn, (unsigned long long)cave_at);
-            else
-                ng_bb_nosync("launch: could not write the 120 Hz trampoline at %#llx (cave %#llx)",
-                             (unsigned long long)fn, (unsigned long long)cave_at);
-        } else {
-            ng_bb_nosync("launch: no room for the 120 Hz cave after the padstub (cave %#llx, pad end %#llx)",
-                         (unsigned long long)cave_at, (unsigned long long)(base + game->pad_hi));
+        /* force 120 Hz after the prologue, at the mode-consuming mov rdx,r13 (fn+0x4c): only when a 120 Hz mode is
+         * requested, and only if the bytes at fn+0x4c match the expected FW 13.60 sequence (or an earlier NG jump to
+         * this same cave). The system library is shared/persistent across launches, so never write blindly on other
+         * firmwares. */
+        if (hz120) {
+            static const uint8_t orig11[11] = { 0x4c, 0x89, 0xea, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
+            const uint64_t fn = l.fn_configure_output;
+            const uint64_t cave_at = (base + game->pad_hi - 0x40) & ~15ull; /* the end of the code padding, clear of the stubs */
+            if (cave_at + 0x20 <= base + game->pad_hi) {
+                static const uint8_t head[13] = { 0xba, 0x0f, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe1, 0x4d, 0x89, 0xf8, 0xff, 0xd0 };
+                uint8_t have[11], cave[18], patch[11];
+                const int32_t back_rel = (int32_t)((int64_t)(fn + 0x57) - (int64_t)(cave_at + 18));
+                const int32_t to_cave = (int32_t)((int64_t)cave_at - (int64_t)(fn + 0x4c + 5));
+                memcpy(cave, head, sizeof head);
+                cave[13] = 0xe9;
+                memcpy(cave + 14, &back_rel, 4);
+                patch[0] = 0xe9;
+                memcpy(patch + 1, &to_cave, 4);
+                memset(patch + 5, 0x90, 6);
+                if (rd(pid, fn + 0x4c, have, sizeof have) != 0) {
+                    ng_bb_nosync("launch: could not read %#llx+0x4c; 120 Hz trampoline skipped",
+                                 (unsigned long long)fn);
+                } else if (memcmp(have, orig11, sizeof orig11) != 0 && memcmp(have, patch, sizeof patch) != 0) {
+                    ng_bb_nosync("launch: %#llx+0x4c bytes %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x do not match; 120 Hz trampoline skipped",
+                                 (unsigned long long)fn, have[0], have[1], have[2], have[3], have[4], have[5], have[6],
+                                 have[7], have[8], have[9], have[10]);
+                } else if (wr(pid, cave_at, cave, sizeof cave) == 0 && wr(pid, fn + 0x4c, patch, sizeof patch) == 0) {
+                    ng_bb_nosync("launch: forced 120 Hz after the prologue at %#llx (cave %#llx)",
+                                 (unsigned long long)fn, (unsigned long long)cave_at);
+                } else {
+                    ng_bb_nosync("launch: could not write the 120 Hz trampoline at %#llx (cave %#llx)",
+                                 (unsigned long long)fn, (unsigned long long)cave_at);
+                }
+            } else {
+                ng_bb_nosync("launch: no room for the 120 Hz cave after the padstub (cave %#llx, pad end %#llx)",
+                             (unsigned long long)cave_at, (unsigned long long)(base + game->pad_hi));
+            }
         }
     }
     uint64_t now = 0;
@@ -1736,6 +1746,11 @@ static int cvar_set(pid_t pid, uint64_t object, uint32_t bits, uint64_t *shadow_
 /* the upscaler's direct call: patch the call, the two CreateTexture calls, the motion-blur branch and the CVars */
 static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
 {
+    if (access("/data/ps5-fg-ng/pbz-no-direct", F_OK) == 0) {
+        ng_bb_nosync("probe: PBZ direct skipped (/data/ps5-fg-ng/pbz-no-direct)");
+        return 0;
+    }
+    const int no_cvars = access("/data/ps5-fg-ng/pbz-no-cvars", F_OK) == 0;
     const struct ng_game *const game = h->game;
     const pid_t pid = h->pid;
     const uint64_t call_site = h->base + game->direct.call;
@@ -1780,7 +1795,7 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         return 0;
     }
     uint8_t now[5];
-    int wrote_call = 0, wrote_depth = 0, wrote_motion = 0, wrote_branch = !game->direct.branch_at;
+    int wrote_call = 0, wrote_depth = 0, wrote_motion = 0, wrote_branch = !game->direct.branch_at || no_cvars;
     call_enc(call_site, h->apply_stub_at, now);
     if (wr(pid, call_site, now, 5) == 0)
         wrote_call = 1;
@@ -1790,7 +1805,7 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
     call_enc(motion_site, h->apply_stub_at + motion_off, now);
     if (wrote_depth && wr(pid, motion_site, now, 5) == 0)
         wrote_motion = 1;
-    if (wrote_motion && game->direct.branch_at &&
+    if (!no_cvars && wrote_motion && game->direct.branch_at &&
         wr(pid, h->base + game->direct.branch_at, game->direct.branch_now, 2) == 0)
         wrote_branch = 1;
     if (!wrote_call || !wrote_depth || !wrote_motion || !wrote_branch) {
@@ -1826,21 +1841,22 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         }
         return 0;
     }
-    const uint32_t cvar_value[7] = { 0u, 0u, 0xbf800000u, 3500u, 0u, 1u, 1u }; /* async 0, MB amount 0, MB max -1, RT pool 3500, t.MaxFPS 0, rhi.SyncInterval 1, r.VSync 1 */
+    const uint32_t cvar_value[7] = { 0u, 0u, 0xbf800000u, 3500u, 0u, 1u, 1u }; /* async 0, MB amount 0, MB max -1, RT pool 3500 (skipped), t.MaxFPS 0, rhi.SyncInterval 1, r.VSync 1 */
     const uint32_t cvar_object[7] = { game->direct.cvar_tsr_async, game->direct.cvar_mb_amount,
-                                      game->direct.cvar_mb_max, game->direct.cvar_rt_pool,
+                                      game->direct.cvar_mb_max, 0u /* r.RenderTargetPoolMin left at stock to avoid FrameBuffer OOM */,
                                       game->direct.cvar_maxfps, game->direct.cvar_sync_interval,
                                       game->direct.cvar_vsync };
+    const int force_no_transient = access("/data/ps5-fg-ng/pbz-no-transient", F_OK) == 0;
     for (int i = 0; i < 7; i++) {
         h->apply_cvar_on[i] = -1;
-        if (cvar_object[i])
+        if (!no_cvars && cvar_object[i])
             h->apply_cvar_on[i] = cvar_set(pid, h->base + cvar_object[i], cvar_value[i], &h->apply_cvar_shadow[i],
                                            h->apply_cvar_was[i]);
-        if (cvar_object[i] && h->apply_cvar_on[i] < 0)
+        if (!no_cvars && cvar_object[i] && h->apply_cvar_on[i] < 0)
             ng_bb_nosync("probe: PBZ direct: CVar %d at %#llx was not set", i, (unsigned long long)(h->base + cvar_object[i]));
     }
     h->apply_transient_on = 0;
-    if (game->direct.cvar_rdg_transient) {
+    if (!no_cvars && force_no_transient && game->direct.cvar_rdg_transient) {
         uint32_t was = 0;
         if (rd(pid, h->base + game->direct.cvar_rdg_transient, &was, 4) == 0) {
             const uint32_t zero = 0;
@@ -1852,7 +1868,13 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         if (h->apply_transient_on < 0)
             ng_bb_nosync("probe: PBZ direct: r.RDG.TransientAllocator at %#llx was not set",
                          (unsigned long long)(h->base + game->direct.cvar_rdg_transient));
+        else
+            ng_bb_nosync("probe: PBZ direct: r.RDG.TransientAllocator=0 (/data/ps5-fg-ng/pbz-no-transient)");
+    } else if (!no_cvars) {
+        ng_bb_nosync("probe: PBZ direct: r.RenderTargetPoolMin + r.RDG.TransientAllocator left at stock (per-texture bForceNonTransient)");
     }
+    if (no_cvars)
+        ng_bb_nosync("probe: PBZ direct: branch/CVars skipped (/data/ps5-fg-ng/pbz-no-cvars)");
     memcpy(h->apply_call_was, call_was, 5);
     memcpy(h->apply_depth_was, depth_was, 5);
     memcpy(h->apply_motion_was, motion_was, 5);

@@ -190,6 +190,9 @@ static uint64_t snap_used;
 static uint32_t zero_run;                  /* flips in a row without a new snapshot */
 static uint32_t last_seq;                  /* the frame the flip before made B's luma for; 0 = none */
 static uint32_t last_format;               /* the frames' format of the flip before (core/hdr.c hdr_format) */
+static uint32_t flip_words[16];            /* PBZ: the apply words at the flip, held for fsr3_ready after the grid waits */
+static uint64_t flip_words_frame;
+static int flip_words_ok;
 static uint32_t flow_seq;                  /* the last frame with added frames whose MV-corruption counter is not read yet;
                                             * 0 = none */
 static uint32_t block_no, frame_no, barrier_no;
@@ -502,6 +505,8 @@ int fsr3_flip_snapshot(struct cb_head *cb)
         return 0;
     if (!snap_take())
         return 0;
+    uint32_t apply_words[16];
+    const int apply_ok = ng_apply_words(a, apply_words);
     const uint64_t number = snap_count;
     const uint32_t place = (uint32_t)(number % PREP_RING);
     struct fsr3_block block = { 0 };
@@ -522,6 +527,11 @@ int fsr3_flip_snapshot(struct cb_head *cb)
     snap_count_set = set;
     snap_count++;
     g->snaps++;
+    if (apply_ok) {
+        copy(flip_words, apply_words, sizeof flip_words);
+        flip_words_frame = g->flips;
+        flip_words_ok = 1;
+    }
     return 1;
 }
 
@@ -845,7 +855,13 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
 
     /* what the game's upscaler was given this frame; a change: the other set */
     uint32_t words[16];
-    const int described = ng_apply_words(a, words); /* one call's words, never a mix of two (common/ng_apply.h) */
+    int described;
+    if (flip_words_ok && flip_words_frame == g->flips) { /* PBZ: the words at the flip, before the grid waits let the next frame write them */
+        copy(words, flip_words, sizeof words);
+        described = 1;
+    } else {
+        described = ng_apply_words(a, words); /* one call's words, never a mix of two (common/ng_apply.h) */
+    }
     int same = snap_set <= 1;
     for (uint32_t i = 0; i < 16; i++)
         same = same && words[i] == snap_words[i];
