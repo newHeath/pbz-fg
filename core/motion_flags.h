@@ -35,6 +35,7 @@
 #define MOTION_FLAG_HOLD_DIM   0x8000000u /* hold_fix 16 */
 #define MOTION_FLAG_HOLD_PIXEL 0x10000000u /* hold_fix 32 */
 #define MOTION_FLAG_PBZ_POLAR  0x40000000u /* PBZ MotionBlur.VelocityFlatten polar decode */
+#define MOTION_FLAG_PBZ_MFSR   0x80000000u /* PBZ PS5 Pro PSSR SIE_MFSRVelocityBuffer Cartesian NDC decode */
 
 static inline uint32_t motion_rule_flags(int32_t same_place, int32_t hold_fix, int32_t pan_fix)
 {

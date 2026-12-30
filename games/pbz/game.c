@@ -47,6 +47,9 @@ const struct ng_game ng_game_pbz = {
         .cvar_sync_interval = 0xbced820, /* rhi.SyncInterval = 1 (v0.3 pbz-unlock) */
         .cvar_vsync = 0xbc2fb80,      /* r.VSync = 1 (v0.3 pbz-unlock) */
         .cvar_ui_alpha_mask = 0xbe0fcb0, /* r.Slate.UIAlphaMaskForFG = 1 */
+        .mfsr_slot = 0xb79a500,       /* FSIE_MFSRUpscaler vtable[AddPasses] at 0xbb9a500 */
+        .mfsr_orig = 0x7f2de60,       /* FSIE_MFSRUpscaler::AddPasses at 0x832de60 */
+        .mfsr_motion_call = 0x7f2e18f, /* SIE_MFSRVelocityBuffer CreateTexture call at 0x832e18f */
     },
 
     /* PBZ's own frame-step unlock (v0.3 pbz-unlock was only CVars): the game stores the immediate 1/30 s into its

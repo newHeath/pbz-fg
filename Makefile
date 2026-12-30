@@ -485,7 +485,7 @@ fsr3_blob_defs = $(foreach p,$(FSR3_BLOBS),-DNG_FSR3_$(shell echo $(p) | tr a-z 
 
 core: $(foreach f,$(FLAVOURS),$(BUILD)/$(f)/core/stub.bin $(BUILD)/$(f)/core/regstub.bin $(BUILD)/$(f)/core/applystub.bin \
       $(BUILD)/$(f)/core/pbzapplystub.bin $(BUILD)/$(f)/core/pbzcap_depth.bin $(BUILD)/$(f)/core/pbzcap_motion.bin \
-      $(BUILD)/$(f)/core/sizestub.bin $(BUILD)/$(f)/core/padstub.bin $(BUILD)/$(f)/core/core.img)
+      $(BUILD)/$(f)/core/pbzmfsrstub.bin $(BUILD)/$(f)/core/sizestub.bin $(BUILD)/$(f)/core/padstub.bin $(BUILD)/$(f)/core/core.img)
 
 define CORE
 $(BUILD)/$(1)/core/stub.bin: core/stub.c core/stub.ld $(wildcard common/*.h) switches/switches.def tools/check_blob.py
@@ -529,6 +529,13 @@ $(BUILD)/$(1)/core/pbzcap_motion.bin: core/pbzcap.c core/stub.ld common/ng_apply
 	ld.lld -T core/stub.ld -e ng_pbzcap_motion -o $$(@D)/pbzcap_motion.elf $$(@D)/pbzcap_motion.o
 	llvm-objcopy -O binary $$(@D)/pbzcap_motion.elf $$@
 	$(PY) tools/check_blob.py stub $$(@D)/pbzcap_motion.elf $$@ $(PBZCAP_MAX) 0x5a5a474e50425a43
+
+$(BUILD)/$(1)/core/pbzmfsrstub.bin: core/pbzmfsrstub.c core/stub.ld common/ng_apply.h tools/check_blob.py
+	@mkdir -p $$(@D)
+	$(BLOB_CC) $(BLOB_FLAGS) $(DEF_$(1)) -fPIC -mno-red-zone -mgeneral-regs-only -Os -c core/pbzmfsrstub.c -o $$(@D)/pbzmfsrstub.o
+	ld.lld -T core/stub.ld -e ng_pbzmfsrstub -o $$(@D)/pbzmfsrstub.elf $$(@D)/pbzmfsrstub.o
+	llvm-objcopy -O binary $$(@D)/pbzmfsrstub.elf $$@
+	$(PY) tools/check_blob.py stub $$(@D)/pbzmfsrstub.elf $$@ $(PBZCAP_MAX) 0x5a5a474e4d465352
 
 $(BUILD)/$(1)/core/padstub.bin: core/padstub.c core/stub.ld common/ng_pad.h tools/check_blob.py
 	@mkdir -p $$(@D)
@@ -588,6 +595,7 @@ $(BUILD)/$(1)/core/core.img: $(CORE_C) core/blobs.S core/blobs_fsr3.S core/core.
 	    -DNG_MOTION_UI_MOTION1='"$(BUILD)/$(1)/shaders/motion/ui_motion1.ngs"' \
 	    -DNG_PROBE_OVERLAY='"$(BUILD)/$(1)/shaders/probe/overlay.ngs"' $(call fsr3_blob_defs,$(1)) \
 	    -DNG_MOTION_RESOLVE_HDR='"$(BUILD)/$(1)/shaders/motion/resolve_hdr.ngs"' \
+	    -DNG_MOTION_RESOLVE_HDR_LEAN='"$(BUILD)/$(1)/shaders/motion/resolve_hdr_lean.ngs"' \
 	    -DNG_POST_SHARPEN_HDR='"$(BUILD)/$(1)/shaders/post/sharpen_hdr.ngs"' \
 	    -DNG_PROBE_OVERLAY_HDR='"$(BUILD)/$(1)/shaders/probe/overlay_hdr.ngs"' \
 	    -DNG_TEXT_TEXT='"$(BUILD)/$(1)/shaders/text/text.ngs"' -DNG_TEXT_TEXT_HDR='"$(BUILD)/$(1)/shaders/text/text_hdr.ngs"' \
@@ -621,6 +629,7 @@ define LOADER
 $(BUILD)/$(1)/ps5-fg-ng.elf: $(LOADER_C) $(wildcard loader/*.h common/*.h) switches/switches.def \
                              $(BUILD)/$(1)/core/stub.bin $(BUILD)/$(1)/core/regstub.bin $(BUILD)/$(1)/core/applystub.bin \
                              $(BUILD)/$(1)/core/pbzapplystub.bin $(BUILD)/$(1)/core/pbzcap_depth.bin $(BUILD)/$(1)/core/pbzcap_motion.bin \
+                             $(BUILD)/$(1)/core/pbzmfsrstub.bin \
                              $(BUILD)/$(1)/core/sizestub.bin $(BUILD)/$(1)/core/padstub.bin $(BUILD)/$(1)/core/core.img tools/bin2c.py \
                              $(PAUSE_IMAGE_C) $(BUILD)/$(1)/gen/webui_bin.c $(CARD_LICENCE)
 	@test -n "$$(PS5_PAYLOAD_SDK)" || { echo "set PS5_PAYLOAD_SDK (ps5-payload-dev SDK)"; exit 1; }
@@ -631,13 +640,14 @@ $(BUILD)/$(1)/ps5-fg-ng.elf: $(LOADER_C) $(wildcard loader/*.h common/*.h) switc
 	$(PY) tools/bin2c.py ng_pbzapplystub_bin $(BUILD)/$(1)/core/pbzapplystub.bin $$(@D)/gen/pbzapplystub_bin.c
 	$(PY) tools/bin2c.py ng_pbzcap_depth_bin $(BUILD)/$(1)/core/pbzcap_depth.bin $$(@D)/gen/pbzcap_depth_bin.c
 	$(PY) tools/bin2c.py ng_pbzcap_motion_bin $(BUILD)/$(1)/core/pbzcap_motion.bin $$(@D)/gen/pbzcap_motion_bin.c
+	$(PY) tools/bin2c.py ng_pbzmfsrstub_bin $(BUILD)/$(1)/core/pbzmfsrstub.bin $$(@D)/gen/pbzmfsrstub_bin.c
 	$(PY) tools/bin2c.py ng_sizestub_bin $(BUILD)/$(1)/core/sizestub.bin $$(@D)/gen/sizestub_bin.c
 	$(PY) tools/bin2c.py ng_padstub_bin $(BUILD)/$(1)/core/padstub.bin $$(@D)/gen/padstub_bin.c
 	$(PY) tools/bin2c.py ng_core_img $(BUILD)/$(1)/core/core.img $$(@D)/gen/core_img.c
 	$(PY) tools/bin2c.py ng_card_licence $(CARD_LICENCE) $$(@D)/gen/card_licence.c
 	$$(PS5_PAYLOAD_SDK)/bin/prospero-clang $(WARN) -Os -ffunction-sections -fdata-sections -Wl,--gc-sections \
 	    $(DEF_$(1)) -DNG_SWITCH_TEXT -o $$@ $(LOADER_C) $$(@D)/gen/stub_bin.c $$(@D)/gen/regstub_bin.c $$(@D)/gen/applystub_bin.c \
-	    $$(@D)/gen/pbzapplystub_bin.c $$(@D)/gen/pbzcap_depth_bin.c $$(@D)/gen/pbzcap_motion_bin.c $$(@D)/gen/sizestub_bin.c $$(@D)/gen/padstub_bin.c \
+	    $$(@D)/gen/pbzapplystub_bin.c $$(@D)/gen/pbzcap_depth_bin.c $$(@D)/gen/pbzcap_motion_bin.c $$(@D)/gen/pbzmfsrstub_bin.c $$(@D)/gen/sizestub_bin.c $$(@D)/gen/padstub_bin.c \
 	    $$(@D)/gen/core_img.c $$(@D)/gen/card_licence.c $(PAUSE_IMAGE_C) $$(@D)/gen/webui_bin.c 2> $$@.log; rc=$$$$?; \
 	    grep -v 'no version information' $$@.log; rm -f $$@.log; exit $$$$rc
 	@test -s $$@ || { echo "BUILD FAILED: $$@"; exit 1; }

@@ -3,8 +3,7 @@
  *
  * Built twice: PBZCAP_SLOT 0 (depth) and 1 (motion). The loader patches the two call sites to these entries and the
  * movabs block placeholder to struct ng_apply. As in v0.3, only the returned texture object and a hit count are
- * noted here; the T# descriptor is not ready at CreateTexture. The apply blob extracts and validates the descriptors
- * after the TSR wrapper returns. The motion texture's Extent.Y is bumped by 2 (v0.3) so FRenderTargetPool never
+ * noted here; the T# descriptor is not ready at CreateTexture. The flip thread validates the pair after TSR returns. The motion texture's Extent.Y is bumped by 2 (v0.3) so FRenderTargetPool never
  * aliases VelocityFlatten with SceneColor; the core uses the depth image's render height for the snapshot.
  */
 #include <stdint.h>
@@ -42,7 +41,7 @@ void *PBZCAP_ENTRY(void *gb, const void *desc, const uint16_t *name, uint32_t fl
         h = (uint32_t)src[0x28] | ((uint32_t)src[0x29] << 8) | ((uint32_t)src[0x2a] << 16) |
             ((uint32_t)src[0x2b] << 24);
     }
-    if (h < 720u || h > 1580u)
+    if (h < 720u || h >= 2160u)
         return ((create_fn)fn)(gb, desc, name, flags); /* leave 3840x2160 title/load textures 100% stock */
     void *tex;
 #if PBZCAP_SLOT == 1
@@ -62,7 +61,7 @@ void *PBZCAP_ENTRY(void *gb, const void *desc, const uint16_t *name, uint32_t fl
     if (tex)
         *((volatile uint8_t *)tex + 25) |= 0x10u; /* FRDGResource::bForceNonTransient (keeps only this texture pooled) */
     struct ng_apply *p = block();
-    p->object[PBZCAP_APPLY] = (uint64_t)(uintptr_t)tex;
-    p->pbz_hits[PBZCAP_SLOT]++;
+    __atomic_store_n(&p->object[PBZCAP_APPLY], (uint64_t)(uintptr_t)tex, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&p->pbz_hits[PBZCAP_SLOT], 1u, __ATOMIC_RELAXED);
     return tex;
 }

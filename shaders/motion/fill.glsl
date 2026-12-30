@@ -38,10 +38,15 @@ bool on_screen(vec2 q, vec2 size) { return all(greaterThanEqual(q, vec2(0.0))) &
 bool no_motion(vec2 v) { return dot(v, v) >= 2560000.0; }
 
 // pa, pb: p itself in A and in B (px(), read by the caller)
+#if NG_PBZ_LEAN
+void fill_fix(inout Point pt, ivec2 p, ivec2 r, float t, float s, vec2 size)
+#else
 void fill_fix(inout Point pt, ivec2 p, ivec2 r, float t, float s, vec2 size, vec4 pa, vec4 pb)
+#endif
 {
     const vec2 c = vec2(p) + 0.5;
     const vec2 mA0 = motion_of(ng.prev, r) * s, mB0 = motion_of(ng.cur, r) * s;
+#if !NG_PBZ_LEAN
     // NG's own (the setting pan_fix, 8; ps5-mvfg has not): the sky's vector is no motion, so a sky hole starts no exit
     // band (normalize() of it always walked up-left, and the band then threw A's sample out or kept the place
     // unwarped); and a gradient from a tap that reads it is no gradient. Sky holes take the pyramid's motion then
@@ -105,6 +110,7 @@ void fill_fix(inout Point pt, ivec2 p, ivec2 r, float t, float s, vec2 size, vec
             break;
         }
     }
+#endif
     if (pt.hole && !pt.band) {
         // the A pixel that lands here: q = c + t * mA(q), three steps
         vec2 mm = mA0;
@@ -126,7 +132,9 @@ void fill_fix(inout Point pt, ivec2 p, ivec2 r, float t, float s, vec2 size, vec
     if (m2 > 64.0 && dot(mA0, mA0) < 0.02 * m2 && dot(mB0, mB0) < 0.02 * m2) {
         const float dA0 = depth_of(ng.prev, r), dB0 = depth_of(ng.cur, r);
         const float zA0 = metres(dA0), zB0 = metres(dB0);
-#if NG_HDR // ps5-mvfg's limit for 10-bit buffers
+#if NG_PBZ_LEAN
+        if (abs(zA0 - zB0) < 0.08 * min(zA0, zB0) + 0.10 && mx3(ad3(px(older, p), px(newer, p))) < 6.0) {
+#elif NG_HDR // ps5-mvfg's limit for 10-bit buffers
         if (mx3(ad3(pa, pb)) < 6.0 && abs(zA0 - zB0) < 0.08 * min(zA0, zB0) + 0.10) {
 #else
         if (mx3(ad3(pa, pb)) < 10.0 && abs(zA0 - zB0) < 0.08 * min(zA0, zB0) + 0.10) {

@@ -195,6 +195,15 @@ ng_motion_resolve_hdr:
     .globl ng_motion_resolve_hdr_end
     .hidden ng_motion_resolve_hdr_end
 ng_motion_resolve_hdr_end:
+    .section .rodata.ng_motion_resolve_hdr_lean, "a"
+    .balign 16
+    .globl ng_motion_resolve_hdr_lean
+    .hidden ng_motion_resolve_hdr_lean
+ng_motion_resolve_hdr_lean:
+    .incbin NG_MOTION_RESOLVE_HDR_LEAN
+    .globl ng_motion_resolve_hdr_lean_end
+    .hidden ng_motion_resolve_hdr_lean_end
+ng_motion_resolve_hdr_lean_end:
     .section .rodata.ng_post_sharpen_hdr, "a"
     .balign 16
     .globl ng_post_sharpen_hdr

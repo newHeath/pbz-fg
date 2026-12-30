@@ -23,7 +23,10 @@ void main()
     ivec2 o = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(o, ng.render_size)))
         return;
-    const uint at = uint(o.y * ng.render_size.x + o.x) * 2u;
+    // PBZ TSR snapshots are already 3x3 dilated and bind all three snapshot slots directly; PBZ PSSR (MFSR) and generic
+    // paths run SH_PREP into the single-slot dilated buffer.
+    const uint base = ((ng.flags & FLAG_PBZ_POLAR) != 0u && (ng.flags & FLAG_PBZ_MFSR) == 0u) ? ng.cur : 0u;
+    const uint at = base + uint(o.y * ng.render_size.x + o.x) * 2u;
     uint bm = dil.d[at];
     float depth = uintBitsToFloat(dil.d[at + 1u]);
     uint key = floatBitsToUint(depth) + 1u; // + 1 so the sky (depth 0) still counts

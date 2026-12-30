@@ -22,7 +22,11 @@ uint64_t ng_al_ticks(const struct ng_al *st, uint64_t ns)
 static void lock(struct ng_al *st)
 {
     while (__atomic_exchange_n(&st->lock, 1u, __ATOMIC_ACQUIRE))
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#else
         __asm__ volatile("pause");
+#endif
 }
 
 static void unlock(struct ng_al *st)

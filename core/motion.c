@@ -90,9 +90,7 @@ static volatile uint32_t snap_count_set; /* the set the last of them used */
 static uint64_t snap_used, seen_calls;
 static uint32_t had_snapshot;            /* the frame before had one, in the slot before */
 static uint32_t frame_no, barrier_no;
-static uint32_t flip_words[16];          /* PBZ: the apply words at the flip, held for motion_ready after the grid waits */
-static uint64_t flip_words_frame;
-static int flip_words_ok;
+static uint32_t pbz_snap_pending, pbz_snap_set, pbz_snap_slot, pbz_snap_prev;
 
 /* this frame's plan, from motion_ready to motion_emit */
 static struct pass {
@@ -310,10 +308,13 @@ static int work_take(uint32_t w, uint32_t h, int may_drop)
     for (uint32_t i = 0, lw = w, lh = h; i < LEVELS; i++, lw = (lw + 1) / 2, lh = (lh + 1) / 2)
         cells += (uint64_t)lw * lh;
     /* the Guard's buffer (shaders/motion/guard.comp): a word, two masks of 8x8 blocks, a record per texel */
-    const uint64_t guard = (1 + 2 * (uint64_t)((w + 7) / 8) * ((h + 7) / 8) + texels) * 4;
+    const uint64_t guard = pbz_direct_mode() ? 0 : (1 + 2 * (uint64_t)((w + 7) / 8) * ((h + 7) / 8) + texels) * 4;
     /* the game's UI layer's masks and UI motion are not in it: core/ui.c takes their buffer apart, and only once the
      * loader names a layer */
-    const uint64_t bytes = (texels * 8 * SLOTS + texels * 4 + cells * 8 + guard + texels * 8 /* the dilated copy */ +
+    /* PBZ TSR snapshots are already dilated by TSR. PS5 Pro PSSR (SIE_MFSR) uses raw SceneDepth +
+     * SIE_MFSRVelocityBuffer, so it allocates the dilated copy and runs SH_PREP like generic games. */
+    const uint64_t dilation = (pbz_direct_mode() && !pbz_mfsr_mode()) ? 0 : texels * 8;
+    const uint64_t bytes = (texels * 8 * SLOTS + texels * 4 + cells * 8 + guard + dilation +
                             GPU_ALIGN - 1) & ~(uint64_t)(GPU_ALIGN - 1);
     if (!work || bytes > work_bytes) {
         if (work && !may_drop)
@@ -346,7 +347,7 @@ static int work_take(uint32_t w, uint32_t h, int may_drop)
     keys_at = snap_bytes, keys_bytes = texels * 4;
     field_at = keys_at + keys_bytes, field_bytes = cells * 8;
     guard_at = field_at + field_bytes, guard_bytes = guard;
-    dil_at = guard_at + guard_bytes, dil_bytes = texels * 8;
+    dil_at = guard_at + guard_bytes, dil_bytes = dilation;
     uint32_t at = 0;
     for (uint32_t i = 0, lw = w, lh = h; i < LEVELS; i++, lw = (lw + 1) / 2, lh = (lh + 1) / 2) {
         level_w[i] = lw, level_h[i] = lh, level_at[i] = at;
@@ -370,7 +371,7 @@ struct thread_cb {
 static void after_apply(struct ng_apply *a, uint64_t context)
 {
     const uint32_t set = snap_set;
-    if (set > 1 || !context || (context & 7) || (a->seq & 1))
+    if (a->pbz_direct || set > 1 || !context || (context & 7) || (a->seq & 1))
         return;
     if (!snap_take()) /* one snapshot for each frame of the game (core/scene.c, the setting snap_once) */
         return;
@@ -405,54 +406,6 @@ static void after_apply(struct ng_apply *a, uint64_t context)
     g->snaps++;
 }
 
-/* PBZ: its TSR wrapper call site has no render-thread context (fs:0-0x28 is 0), so after_apply cannot put the
- * snapshot into the game's RHI command list. The same snapshot goes into the game's own DCB at its display flip
- * instead, before motion_ready plans this frame. The state mirrors after_apply exactly: the pending set is the one
- * staged at the previous flip, and snap_count/snap_count_set are read by motion_ready as after_apply would leave them.
- * 1 = put, 0 = nothing to do, -1 = put failed (it called fail()). */
-int motion_flip_snapshot(struct cb_head *cb)
-{
-    struct ng_apply *a = (struct ng_apply *)((uint8_t *)g + NG_APPLY_OFFSET);
-    if (!pbz_direct_mode() || a->magic != NG_APPLY_MAGIC ||
-        a->fn_after != (uint64_t)(uintptr_t)&after_apply)
-        return 0;
-    const uint32_t set = snap_set;
-    if (set > 1)
-        return 0;
-    if (a->seq & 1)
-        return 0;
-    if (!snap_take())
-        return 0;
-    uint32_t apply_words[16];
-    const int apply_ok = ng_apply_words(a, apply_words);
-    const uint32_t slot = (uint32_t)(snap_count % SLOTS);
-    const uint32_t vr = a->fov_last;
-    const uint32_t vw = vr >> 16, vh = vr & 0xffffu;
-    uint32_t sflags = MOTION_FLAG_PBZ_POLAR;
-    if (vw >= 640u && vw <= 2816u && vh >= 360u && vh <= 1584u)
-        sflags |= (vw & 0x3fffu) | ((vh & 0x3fffu) << 14u);
-    ((struct motion_block *)snap_block(set, slot))->flags = sflags;
-    flush(snap_block(set, slot), sizeof(struct motion_block));
-    uint32_t words[NG_DISPATCH_MAX_WORDS];
-    struct ng_words w = { words, words + NG_DISPATCH_MAX_WORDS, 0 };
-    if (ng_emit_dispatch(&w, sh_of[SH_SNAP], code_at(SH_SNAP), (uint64_t)(uintptr_t)snap_table(set, slot),
-                         ng_groups(snap_w, sh_of[SH_SNAP]->workgroup[0]),
-                         ng_groups(snap_h, sh_of[SH_SNAP]->workgroup[1])) != 0)
-        return 0;
-    if (put(cb, words, (uint32_t)(w.at - words)) != 0)
-        return -1;
-    ui_note(cb->up, cb->down);
-    snap_count_set = set;
-    snap_count++;
-    g->snaps++;
-    if (apply_ok) {
-        copy(flip_words, apply_words, sizeof flip_words);
-        flip_words_frame = g->flips;
-        flip_words_ok = 1;
-    }
-    return 1;
-}
-
 /* The stage ends or pauses: no more snapshots, and the render thread is out of after_apply. The work memory stays
  * (the frame's last snapshot may not have run yet): the stub gives it back at the stop. Returns 1 if snapshots were on:
  * the caller then lets the game's frames with them pass before NG's memory goes. */
@@ -461,8 +414,9 @@ int motion_end(void)
     struct ng_apply *a = (struct ng_apply *)((uint8_t *)g + NG_APPLY_OFFSET);
     const int was_on = a->magic == NG_APPLY_MAGIC && a->fn_after != 0;
     snap_set = ~0u;
+    pbz_snap_pending = 0;
     if (a->magic == NG_APPLY_MAGIC) {
-        a->fn_after = 0;
+        __atomic_store_n(&a->fn_after, 0, __ATOMIC_RELEASE);
         __asm__ volatile("mfence" : : : "memory"); /* the store is seen before busy is read (core/applystub.c) */
         for (uint32_t i = 0; i < 100000000u && a->busy; i++)
             __asm__ volatile("pause");
@@ -482,6 +436,7 @@ int motion_holds(void)
  * memory goes back; asked again, MOTION takes it anew as at its first frame */
 void motion_drop(void)
 {
+    pbz_snap_pending = 0;
     work_drop();
     unused = WARP_SETTLE;
 }
@@ -495,7 +450,7 @@ static void snap_stage(uint32_t set, const uint32_t *words, uint32_t w, uint32_t
         block.display_w = (int32_t)shown_w, block.display_h = (int32_t)shown_h;
         block.cur = slot * w * h * 2;
         if (pbz_direct_mode())
-            block.flags |= MOTION_FLAG_PBZ_POLAR;
+            block.flags |= MOTION_FLAG_PBZ_POLAR | (pbz_mfsr_mode() ? MOTION_FLAG_PBZ_MFSR : 0u);
         copy(snap_block(set, slot), &block, sizeof block);
         flush(snap_block(set, slot), sizeof block);
         uint8_t *const table = snap_table(set, slot);
@@ -555,6 +510,7 @@ static int code_place(void)
 
 int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle)
 {
+    pbz_snap_pending = 0;
     struct ng_apply *a = (struct ng_apply *)((uint8_t *)g + NG_APPLY_OFFSET);
     if (!overlay_shader || state == 2 || a->magic != NG_APPLY_MAGIC)
         return 0; /* overlay_shader: set when the tile test passed */
@@ -571,40 +527,67 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
     }
     if (settle < WARP_SETTLE)
         settle++;
+    if (snap_set <= 1 && a->fn_after != (uint64_t)(uintptr_t)&after_apply) {
+        last_set = snap_set;
+        snap_set = ~0u;
+        had_snapshot = 0;
+    }
     const uint64_t calls = a->calls;
-    const int called = calls != seen_calls; /* the game called its upscaler since the last flip */
+    const int called = calls != seen_calls && (!a->pbz_direct || a->words_at[NG_APPLY_DEPTH]); /* the game called its upscaler since the last flip */
     seen_calls = calls; /* the calls per flip and the scene's verdict are counted at every flip by core/scene.c */
 
     /* what the game's upscaler was given this frame; a change: the other set */
     uint32_t words[16];
-    int described;
-    if (flip_words_ok && flip_words_frame == g->flips) { /* PBZ: the words at the flip, before the grid waits let the next frame write them */
-        copy(words, flip_words, sizeof words);
-        described = 1;
-    } else {
-        described = ng_apply_words(a, words); /* one call's words, never a mix of two (common/ng_apply.h) */
-    }
-    int same = snap_set <= 1;
+    const int described = ng_apply_words(a, words);
+    int same = snap_set <= 1 && (!pbz_mfsr_mode() || dil_bytes > 0);
     for (uint32_t i = 0; i < 16; i++)
         same = same && words[i] == snap_words[i];
+    uint32_t pbz_w = 0, pbz_h = 0;
+    if (described && pbz_direct_mode()) {
+        /* PBZ's VelocityFlatten is 2 rows taller than the render size (v0.3's Extent.Y + 2 pool guard): use the
+         * depth image's height for the snapshot, while the motion T# keeps its real 1534-row extent */
+        words_size(words + 8, &pbz_w, &pbz_h);
+        /* PBZ 60->120 (mode 2): cap MOTION's internal vector field to 960px wide (4x4 blocks on 4K) while PBZ
+         * keeps rendering at full resolution; snap.comp resamples cleanly. */
+        if (mode_run() == 2 && pbz_w > 960u) {
+            pbz_h = ((pbz_h * 960u + pbz_w / 2u) / pbz_w) & ~1u;
+            pbz_w = 960u;
+            if (pbz_h < 64u)
+                pbz_h = 64u;
+        }
+    }
+    /* PS5 Pro PSSR (SIE_MFSR) ping-pongs RDG pool textures frame-to-frame at the same extent. On PBZ's flip-thread
+     * snapshot path, rebind only the retired current slot's T# descriptors in-place without resetting history. */
+    const int pbz_rebind = described && !same && pbz_direct_mode() && work && snap_set <= 1 &&
+                           a->fn_after == (uint64_t)(uintptr_t)&after_apply &&
+                           pbz_w == snap_w && pbz_h == snap_h &&
+                           (!pbz_mfsr_mode() || dil_bytes >= (uint64_t)pbz_w * pbz_h * 8);
     int fresh = 0;
-    if (described && !same) {
+    if (described && !same && !pbz_rebind) {
         /* The game made its images anew. Snapshots stop; the other set is written for the new images once nothing
          * reads what it held (and, when the render size grew past the memory, once nothing uses that memory: MOTION
          * rests for a few frames, the mix is shown, then the memory is taken anew). The game's UI layer may be gone
          * with them: dropped here, before any way out of this frame, and not read until the loader names it anew */
         ui_remade();
-        uint32_t w, h;
-        /* PBZ's VelocityFlatten is 2 rows taller than the render size (v0.3's Extent.Y + 2 pool guard): use the
-         * depth image's height for the snapshot, while the motion T# keeps its real 1534-row extent */
-        words_size(words + (pbz_direct_mode() ? 8 : 0), &w, &h);
         if (snap_set <= 1) {
             last_set = snap_set;
             snap_set = ~0u;
         }
         had_snapshot = 0;
+        /* Do not restage PBZ tables while an older frame can still read them. */
+        if (pbz_direct_mode() && !pbz_set_available(last_set ^ 1u)) {
+            unused++;
+            return 0;
+        }
+        uint32_t w, h;
+        if (pbz_direct_mode()) {
+            w = pbz_w;
+            h = pbz_h;
+        } else {
+            words_size(words, &w, &h);
+        }
         const uint64_t texels = (uint64_t)w * h;
-        const int holds = work && texels <= work_room;
+        const int holds = work && texels <= work_room && (!pbz_mfsr_mode() || dil_bytes >= texels * 8);
         /* the old memory goes back only when no snapshot naming it can still wait in the render thread's stream (a
          * frame ahead of the flip; they stopped `unused` flips ago) or on the GPU, and nothing of NG's runs. The
          * snapshots sit in the game's own command buffers and no marker of NG's tells when the GPU ran the last one,
@@ -621,12 +604,40 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
             last_set = set;
             snap_w = w, snap_h = h;
             snap_set = set; /* the render thread's next snapshot uses the new set */
-            a->fn_after = (uint64_t)(uintptr_t)&after_apply;
+            __atomic_store_n(&a->fn_after, (uint64_t)(uintptr_t)&after_apply, __ATOMIC_RELEASE);
         } else {
             unused++;
             return 0;
         }
     } else if (described) {
+        if (pbz_direct_mode() && work && snap_set <= 1 &&
+            a->fn_after == (uint64_t)(uintptr_t)&after_apply) {
+            const uint32_t slot = (uint32_t)(snap_count % SLOTS);
+            if (pbz_snapshot_ready(a, words, snap_set, slot) && snap_take()) {
+                uint8_t *const table = snap_table(snap_set, slot);
+                bind_game_image(table, SH_SNAP, 1, words);
+                bind_game_image(table, SH_SNAP, 2, words + 8);
+                flush(table, TABLE2_STEP);
+                copy(snap_words, words, sizeof words);
+                const uint32_t vr = pbz_view_rect();
+                struct motion_block *block = (struct motion_block *)snap_block(snap_set, slot);
+                union { uint32_t u; float f; } sec = { a->fov_was };
+                const float sf = (sec.f >= 0.5f && sec.f <= 1.0f) ? sec.f : 1.0f;
+                block->fine_w = (int32_t)(vr >> 16);
+                block->fine_h = (int32_t)(vr & 0xffffu);
+                block->coarse_w = (int32_t)((float)shown_w * sf + 0.5f);
+                block->coarse_h = (int32_t)((float)shown_h * sf + 0.5f);
+                block->flags = MOTION_FLAG_PBZ_POLAR | (pbz_mfsr_mode() ? MOTION_FLAG_PBZ_MFSR : 0u);
+                flush(block, sizeof *block);
+                pbz_snap_pending = 1;
+                pbz_snap_set = snap_set;
+                pbz_snap_slot = slot;
+                pbz_snap_prev = ~0u;
+                snap_count_set = snap_set;
+                snap_count++;
+                g->snaps++;
+            }
+        }
         const uint64_t snaps = snap_count;
         fresh = snaps == snap_used + 1 && snap_count_set == snap_set;
         if (snaps != snap_used && !fresh)
@@ -658,15 +669,17 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
     /* FLAG_COUNTER is not set: no counter is in the game's frames any more. The text layer draws after the resolve,
      * and the older frame read here is its copy taken before the text went in (core/text.c, text_older) */
     uint32_t flags = (scene != SCENE_WARP ? FLAG_REAL : 0) | (scene == SCENE_MIX ? FLAG_MIX : 0) | (fresh && had_snapshot ? FLAG_PREV : 0) |
-                     (pbz_direct_mode() ? MOTION_FLAG_PBZ_POLAR : 0u) |
+                     (pbz_direct_mode() ? (MOTION_FLAG_PBZ_POLAR | (pbz_mfsr_mode() ? MOTION_FLAG_PBZ_MFSR : 0u)) : 0u) |
                      motion_rule_flags(NG_SW(&cfg, same_place), NG_SW(&cfg, hold_fix), NG_SW(&cfg, pan_fix));
+    if (pbz_snap_pending && !(flags & FLAG_REAL) && (flags & FLAG_PREV))
+        pbz_snap_prev = (uint32_t)((snap_used + SLOTS - 2) % SLOTS);
     const uint64_t older = text_older(index);
 #ifdef NG_DEBUG_BUILD
     if (NG_SW(&cfg, debug_view) == 8 || (NG_SW(&cfg, debug_view) >= 11 && NG_SW(&cfg, debug_view) <= 21 && NG_SW(&cfg, debug_view) != 20)) /* the resolve's own views: see its end (20 is FSR3's alone) */
         flags |= FLAG_VIEW | (uint32_t)NG_SW(&cfg, debug_view) << 8;
 #endif
     plan_count = 0;
-    ui_frame((flags & FLAG_REAL) != 0, described && !same, called, count, cur, level_w[0], level_h[0], older, launch->game_buffer[index],
+    ui_frame((flags & FLAG_REAL) != 0, described && !same && !pbz_rebind, called, count, cur, level_w[0], level_h[0], older, launch->game_buffer[index],
              work, snap_bytes);
     for (uint32_t j = 0; j < count; j++) { /* each added frame: its own time, blocks, tables and buffer */
         const uint32_t ring = place0 + j, k = buffers[j];
@@ -686,11 +699,13 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
         }
         flush(ring_block(ring, 0), PAIRS * UBO_BYTES);
         uint8_t *t;
+        const int pbz = pbz_direct_mode();
+        const int pbz_skip_dil = pbz && !pbz_mfsr_mode();
         if (!(flags & FLAG_REAL)) {
             const uint32_t rw = level_w[0], rh = level_h[0];
             /* the first added frame's clear also dilates B's motion for the scatters of every one (ps5-mvfg's pass 1):
              * the same each time, so made once per game frame */
-            const uint32_t clear = j == 0 ? SH_PREP : SH_CLEAR;
+            const uint32_t clear = !pbz_skip_dil && j == 0 ? SH_PREP : SH_CLEAR;
             t = ring_table(ring, T_CLEAR);
             bind_block(t, clear, 0, ring_block(ring, 0));
             bind_buffer(t, clear, 1, keys_at, keys_bytes);
@@ -702,12 +717,12 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
             plan_add(clear, T_CLEAR, rw, rh);
             t = ring_table(ring, T_KEYS);
             bind_block(t, SH_KEYS, 0, ring_block(ring, 0));
-            bind_buffer(t, SH_KEYS, 1, dil_at, dil_bytes);
+            bind_buffer(t, SH_KEYS, 1, pbz_skip_dil ? 0 : dil_at, pbz_skip_dil ? snap_bytes : dil_bytes);
             bind_buffer(t, SH_KEYS, 2, keys_at, keys_bytes);
             plan_add(SH_KEYS, T_KEYS, rw, rh);
             t = ring_table(ring, T_WRITE);
             bind_block(t, SH_WRITE, 0, ring_block(ring, 0));
-            bind_buffer(t, SH_WRITE, 1, dil_at, dil_bytes);
+            bind_buffer(t, SH_WRITE, 1, pbz_skip_dil ? 0 : dil_at, pbz_skip_dil ? snap_bytes : dil_bytes);
             bind_buffer(t, SH_WRITE, 2, keys_at, keys_bytes);
             bind_buffer(t, SH_WRITE, 3, field_at, field_bytes);
             plan_add(SH_WRITE, T_WRITE, rw, rh);
@@ -746,7 +761,7 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
         plan_add(SH_RESOLVE, T_RESOLVE, shown_w, shown_h);
         /* the Guard: the player from the newer frame, over what the resolve wrote. Not over a working picture */
         /* Not with 10-bit buffers: its last step leaves the game's UI alone by the 8-bit alpha mark (ps5-mvfg: SDR only) */
-        if (!(flags & (FLAG_REAL | FLAG_VIEW)) && NG_SW(&cfg, guard) && hdr_format() == NG_FMT_RGBA8) {
+        if (!pbz && !(flags & (FLAG_REAL | FLAG_VIEW)) && NG_SW(&cfg, guard) && hdr_format() == NG_FMT_RGBA8) {
             static const uint8_t reads_snap[5] = { 1, 1, 0, 1, 0 };
             const uint32_t rw = level_w[0], rh = level_h[0], bw = (rw + 7) / 8, bh = (rh + 7) / 8;
             const uint32_t width[5] = { 1, bw, bw, rw, shown_w }, height[5] = { 1, bh, bh, rh, shown_h };
@@ -763,7 +778,10 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
             bind_frame(t, SH_GUARD_APPLY, 5, launch->block_at[k], 1);
             ui_bind(t, sh_of[SH_GUARD_APPLY], 6, ring);
         }
-        flush(ring_table(ring, 0), T_COUNT * TABLE2_STEP);
+        if (pbz && (flags & FLAG_REAL))
+            flush(ring_table(ring, T_RESOLVE), TABLE2_STEP);
+        else
+            flush(ring_table(ring, 0), (pbz ? T_RESOLVE + 1 : T_COUNT) * TABLE2_STEP);
     }
     if (flags & FLAG_REAL)
         g->real_frames++;
@@ -787,6 +805,8 @@ int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int id
  * to a group, so no pair of a group is left unchecked. */
 static int beside(const struct pass *a, const struct pass *b)
 {
+    if (a->shader == SH_COUNT + UI_MASK && (b->shader == SH_CLEAR || b->shader == SH_PREP))
+        return 1;
     if (a->shader >= SH_COUNT || b->shader >= SH_COUNT) /* the UI passes (core/ui.c): not looked at here */
         return 0;
     if (a->shader == SH_RESOLVE && b->shader == SH_GUARD_REF)
@@ -801,6 +821,24 @@ int motion_emit(struct cb_head *cb)
 {
     const int pairs = (NG_SW(&cfg, fsr3_cost) & 4) != 0;
     int joined = 0; /* this pass runs beside the one before: no barrier before it */
+    /* PBZ: emit the snapshot right after stage_emit_begin's EOP barrier and before plan[0]'s OFF_MOTION barrier,
+     * only when MOTION is actually selected for this flip. */
+    if (pbz_snap_pending) {
+        const uint32_t set = pbz_snap_set, slot = pbz_snap_slot, prev = pbz_snap_prev;
+        pbz_snap_pending = 0;
+        uint32_t words[NG_DISPATCH_MAX_WORDS];
+        struct ng_words w = { words, words + NG_DISPATCH_MAX_WORDS, 0 };
+        if (ng_emit_dispatch(&w, sh_of[SH_SNAP], code_at(SH_SNAP), (uint64_t)(uintptr_t)snap_table(set, slot),
+                             ng_groups(snap_w, sh_of[SH_SNAP]->workgroup[0]),
+                             ng_groups(snap_h, sh_of[SH_SNAP]->workgroup[1])) != 0) {
+            fail(NG_FAIL_CMD_SPACE, -4);
+            return -1;
+        }
+        if (put(cb, words, (uint32_t)(w.at - words)) != 0)
+            return -1;
+        ui_note(cb->up, cb->down);
+        pbz_submitted(set, slot, prev);
+    }
 #ifdef NG_DEBUG_BUILD
     stamp_n[stamp_ring] = 0;
     stamp_cpu[stamp_ring] = ticks();

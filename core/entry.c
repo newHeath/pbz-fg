@@ -68,7 +68,6 @@ static uint64_t core_flip(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
         return 0;
     }
     if (g->probe_runs >= NG_PROBE_RUNS && g->probe_pass == NG_PROBE_RUNS && launch) {
-        pbz_apply_extract((struct ng_apply *)((uint8_t *)g + NG_APPLY_OFFSET));
         show(a, b, c, d, e, f, now);
         /* the game's own flip stays as it is, or shows NG's first added frame while the pacer makes the frame's other
          * flips, the game's frame last (core/pace.c) */

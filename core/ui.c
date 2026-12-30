@@ -622,7 +622,7 @@ void ui_frame(int is_real, int remade, int is_called, uint32_t added, uint32_t s
             flags |= UI_MASKS;
             if (u->on)
                 flags |= UI_EXACT;
-            if (u->on && !real)
+            if (u->on && !real && !(pbz_alpha && mode_run() == 2))
                 flags |= UI_MOTION;
         }
         if (flags & UI_MOTION)

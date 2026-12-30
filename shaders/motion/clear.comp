@@ -26,28 +26,20 @@ void main()
         return;
     uint i = uint(p.y * ng.render_size.x + p.x);
 #ifdef PREP
-    if ((ng.flags & FLAG_PBZ_POLAR) != 0u) {
-        /* PBZ's TSR.ClosestDepthTexture + MotionBlur.VelocityFlatten are already 3x3 dilated by TSRDilateVelocity.usf;
-         * dilating a second time bloats every foreground edge into a 5x5 halo and smears background pixels. */
-        uint j = ng.cur + i * 2u;
-        dil.d[i * 2u] = snap.data[j];
-        dil.d[i * 2u + 1u] = floatBitsToUint(max(uintBitsToFloat(snap.data[j + 1u]), 0.0));
-    } else {
-        float bd = -1.0;
-        uint bm = 0u;
-        for (int dy = -1; dy <= 1; dy++)
-            for (int dx = -1; dx <= 1; dx++) {
-                ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), ng.render_size - 1);
-                uint j = ng.cur + uint(q.y * ng.render_size.x + q.x) * 2u;
-                float d = uintBitsToFloat(snap.data[j + 1u]);
-                if (d > bd) {
-                    bd = d;
-                    bm = snap.data[j];
-                }
+    float bd = -1.0;
+    uint bm = 0u;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), ng.render_size - 1);
+            uint j = ng.cur + uint(q.y * ng.render_size.x + q.x) * 2u;
+            float d = uintBitsToFloat(snap.data[j + 1u]);
+            if (d > bd) {
+                bd = d;
+                bm = snap.data[j];
             }
-        dil.d[i * 2u] = bm;
-        dil.d[i * 2u + 1u] = floatBitsToUint(max(bd, 0.0));
-    }
+        }
+    dil.d[i * 2u] = bm;
+    dil.d[i * 2u + 1u] = floatBitsToUint(max(bd, 0.0));
 #endif
     keys.k[i] = 0u;
     field.f[i * 2u] = 0u;

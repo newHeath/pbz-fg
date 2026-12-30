@@ -64,6 +64,7 @@ const uint FLAG_HOLD_DIM = 0x8000000u;  // hold_fix 16: the hold's tests on mean
 const uint FLAG_HOLD_PIXEL = 0x10000000u; // hold_fix 32: the hold's test on the pixel's samples also needs one side clearly darker
 const uint FLAG_PASS_RING = 0x2000000u; // pan_fix 64: the dilation's ring takes the motion of what is seen there (fill.glsl)
 const uint FLAG_PBZ_POLAR = 0x40000000u; // PBZ MotionBlur.VelocityFlatten (R11G11B10_FLOAT polar -> Cartesian B->A)
+const uint FLAG_PBZ_MFSR = 0x80000000u;  // PBZ PS5 Pro PSSR SIE_MFSRVelocityBuffer (PF_G16R16F NDC -> Cartesian B->A)
 
 const float NEAR = 0.05;
 const uint EMPTY = 0u, FILLED = 1u, SCATTERED = 2u; // a field cell's state

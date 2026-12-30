@@ -131,6 +131,8 @@ _Static_assert(sizeof(struct fsr3_block) == UBO_BYTES, "fsr3 block size");
 #define F_HOLD_LONE  2147483648u
 /* PBZ (bit 30, free in prep): decode MotionBlur.VelocityFlatten polar (length, atan2/(2*pi)+0.5) to Cartesian B->A */
 #define F_PBZ_POLAR  1073741824u
+/* PBZ PS5 Pro PSSR (bit 29, free in prep): decode SIE_MFSRVelocityBuffer NDC delta to 4K Cartesian B->A */
+#define F_PBZ_MFSR   536870912u
 #ifdef NG_DEBUG_BUILD
 /* the resolve's views (the setting debug_view; shaders/fsr3/fi_resolve.comp): NG's own (bit 15, compiled in the debug
  * build only), and his two as they are (his switches fsr3-dbg, bit 11, and exitdebug, bit 23) */
@@ -192,12 +194,10 @@ static uint64_t snap_used;
 static uint32_t zero_run;                  /* flips in a row without a new snapshot */
 static uint32_t last_seq;                  /* the frame the flip before made B's luma for; 0 = none */
 static uint32_t last_format;               /* the frames' format of the flip before (core/hdr.c hdr_format) */
-static uint32_t flip_words[16];            /* PBZ: the apply words at the flip, held for fsr3_ready after the grid waits */
-static uint64_t flip_words_frame;
-static int flip_words_ok;
 static uint32_t flow_seq;                  /* the last frame with added frames whose MV-corruption counter is not read yet;
                                             * 0 = none */
 static uint32_t block_no, frame_no, barrier_no;
+static uint32_t pbz_prep_pending, pbz_prep_set, pbz_prep_slot, pbz_prep_place, pbz_prep_prev;
 static uint64_t seen_calls;                /* the game's upscaler calls the flip before saw (core/ui.c's mask pass) */
 static struct ui_masks masks;              /* this frame's, from core/ui.c; flags 0 = none */
 static struct ui_masks mask_b;             /* the newer game frame's alone (core/ui.c ui_mask_b_now), for the HUD check's
@@ -444,7 +444,7 @@ struct thread_cb {
 static void after_apply(struct ng_apply *a, uint64_t context)
 {
     const uint32_t set = snap_set;
-    if (set > 1 || !context || (context & 7) || (a->seq & 1))
+    if (a->pbz_direct || set > 1 || !context || (context & 7) || (a->seq & 1))
         return;
     if (!snap_take()) /* one prep for each frame of the game (core/scene.c, the setting snap_once) */
         return;
@@ -487,58 +487,6 @@ static void after_apply(struct ng_apply *a, uint64_t context)
     snap_count_set = set;
     snap_count++;
     g->snaps++;
-}
-
-/* PBZ: its TSR wrapper call site has no render-thread context (fs:0-0x28 is 0), so after_apply cannot put the
- * FSR3 prep into the game's RHI command list. The pending prep goes into the game's own DCB at its display flip
- * instead, before fsr3_ready plans this frame. The state mirrors after_apply exactly: the set staged at the previous
- * flip, the same prep block and table, snap_count/snap_count_set read by fsr3_ready as after_apply would leave them.
- * 1 = put, 0 = nothing to do, -1 = put failed (it called fail()). */
-int fsr3_flip_snapshot(struct cb_head *cb)
-{
-    struct ng_apply *a = (struct ng_apply *)((uint8_t *)g + NG_APPLY_OFFSET);
-    if (!pbz_direct_mode() || a->magic != NG_APPLY_MAGIC ||
-        a->fn_after != (uint64_t)(uintptr_t)&after_apply)
-        return 0;
-    const uint32_t set = snap_set;
-    if (set > 1)
-        return 0;
-    if (a->seq & 1)
-        return 0;
-    if (!snap_take())
-        return 0;
-    uint32_t apply_words[16];
-    const int apply_ok = ng_apply_words(a, apply_words);
-    const uint64_t number = snap_count;
-    const uint32_t place = (uint32_t)(number % PREP_RING);
-    struct fsr3_block block = { 0 };
-    block.flags = (a->cut ? F_STALE | F_CUT : 0) | F_PBZ_POLAR;
-    block.num_levels = OF_LEVELS, block.dir = gens_max, block.w = MW, block.h = MH;
-    block.seq = (uint32_t)(number + TAG_BASE - 1);
-    const uint32_t vr = a->fov_last;
-    const uint32_t vw = vr >> 16, vh = vr & 0xffffu;
-    block.rw = (vw >= 640u && vw <= 2816u && vh >= 360u && vh <= 1584u) ? vw : snap_w;
-    block.rh = (vw >= 640u && vw <= 2816u && vh >= 360u && vh <= 1584u) ? vh : snap_h;
-    block.pass = S_PREP;
-    copy(prep_block(set, place), &block, sizeof block);
-    flush(prep_block(set, place), sizeof block);
-    uint32_t words[NG_DISPATCH_MAX_WORDS];
-    struct ng_words w = { words, words + NG_DISPATCH_MAX_WORDS, 0 };
-    if (ng_emit_dispatch(&w, sh_of[S_PREP], code_at(S_PREP), (uint64_t)(uintptr_t)prep_table(set, place),
-                         ng_groups(MW, sh_of[S_PREP]->workgroup[0]), ng_groups(MH, sh_of[S_PREP]->workgroup[1])) != 0)
-        return 0;
-    if (put(cb, words, (uint32_t)(w.at - words)) != 0)
-        return -1;
-    ui_note(cb->up, cb->down);
-    snap_count_set = set;
-    snap_count++;
-    g->snaps++;
-    if (apply_ok) {
-        copy(flip_words, apply_words, sizeof flip_words);
-        flip_words_frame = g->flips;
-        flip_words_ok = 1;
-    }
-    return 1;
 }
 
 /* the prep's tables for the game's images as they are now, into the set that is not in use */
@@ -792,6 +740,7 @@ int fsr3_room(uint32_t count, uint64_t *bytes_out)
  * back; asked again, it starts anew */
 void fsr3_drop(void)
 {
+    pbz_prep_pending = 0;
     if (!work)
         return;
     g->motion_base = 0; /* first: the stub must not give it back again */
@@ -835,6 +784,7 @@ int fsr3_fallback(void)
  * idle: nothing of NG is in flight on the GPU. */
 int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle)
 {
+    pbz_prep_pending = 0;
     if (state == ST_NONE || state == ST_OFF) /* core/show.c asks only while FSR3 is chosen */
         state = ST_WAIT;
     g->fsr3_state = state;
@@ -847,7 +797,7 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
     }
     g->fsr3_state = state;
     const uint64_t calls = a->calls;
-    const int called = calls != seen_calls; /* the game called its upscaler since the last flip */
+    const int called = calls != seen_calls && (!a->pbz_direct || a->words_at[NG_APPLY_DEPTH]); /* the game called its upscaler since the last flip */
     seen_calls = calls;
     if (count > gens_max || count == 0)
         return 0;
@@ -861,35 +811,40 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
 
     /* what the game's upscaler was given this frame; a change: the other set */
     uint32_t words[16];
-    int described;
-    if (flip_words_ok && flip_words_frame == g->flips) { /* PBZ: the words at the flip, before the grid waits let the next frame write them */
-        copy(words, flip_words, sizeof words);
-        described = 1;
-    } else {
-        described = ng_apply_words(a, words); /* one call's words, never a mix of two (common/ng_apply.h) */
-    }
+    const int described = ng_apply_words(a, words);
     int same = snap_set <= 1;
     for (uint32_t i = 0; i < 16; i++)
         same = same && words[i] == snap_words[i];
+    uint32_t pbz_w = 0, pbz_h = 0;
+    if (described && pbz_direct_mode())
+        words_size(words + 8, &pbz_w, &pbz_h);
+    /* PS5 Pro PSSR (SIE_MFSR) ping-pongs RDG pool textures frame-to-frame. On PBZ's flip-thread prep path, rebind
+     * the retired current place's T# descriptors in-place without dropping back to MIX. */
+    const int pbz_rebind = described && !same && pbz_direct_mode() && snap_set <= 1 &&
+                           a->fn_after == (uint64_t)(uintptr_t)&after_apply &&
+                           pbz_w >= 256u && pbz_h >= 144u && pbz_w <= 3840u && pbz_h <= 2160u;
     int fresh = 0;
-    if (described && !same) {
+    if (described && !same && !pbz_rebind) {
         /* the game made its images anew: its UI layer may be gone with them. Dropped before any way out of this frame,
          * and not read until the loader names it anew (core/ui.c, as core/motion.c does) */
         ui_remade();
-        uint32_t w, h;
-        /* PBZ's VelocityFlatten is 2 rows taller than the render size (v0.3's Extent.Y + 2 pool guard): use the
-         * depth image's height for the FSR3 prep, while the motion T# keeps its real 1534-row extent */
-        words_size(words + (pbz_direct_mode() ? 8 : 0), &w, &h);
         if (snap_set <= 1) {
             last_set = snap_set;
             snap_set = ~0u;
         }
         last_seq = 0;
+        /* Do not restage PBZ tables while an older frame can still read them. */
+        if (pbz_direct_mode() && !pbz_set_available(last_set ^ 1u))
+            return 0;
+        uint32_t w, h;
+        /* PBZ's VelocityFlatten is 2 rows taller than the render size (v0.3's Extent.Y + 2 pool guard): use the
+         * depth image's height for the FSR3 prep, while the motion T# keeps its real 1534-row extent */
+        words_size(words + (pbz_direct_mode() ? 8 : 0), &w, &h);
         /* his render sizes (mvfg.inc fg_render_size): outside them the game's frames as they are. PBZ Quality's
          * 2720 x 1532 is above mvfg's 2560 x 1440 limit; the FSR3 field itself is fixed at 1280 x 720/480 x 270, so
          * the PBZ direct path allows the render size TSR actually gives (up to the T# scan's 2816 x 1584). */
-        const uint32_t max_w = pbz_direct_mode() ? 2816u : 2560u;
-        const uint32_t max_h = pbz_direct_mode() ? 1584u : 1440u;
+        const uint32_t max_w = pbz_direct_mode() ? 3840u : 2560u;
+        const uint32_t max_h = pbz_direct_mode() ? 2160u : 1440u;
         if (w < 256 || h < 144 || w > max_w || h > max_h || !(idle || settle >= WARP_SETTLE))
             return 0;
         const uint32_t set = last_set ^ 1;
@@ -900,9 +855,43 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
         snap_w = w, snap_h = h;
         snap_used = snap_count;
         snap_set = set;
-        a->fn_after = (uint64_t)(uintptr_t)&after_apply;
+        __atomic_store_n(&a->fn_after, (uint64_t)(uintptr_t)&after_apply, __ATOMIC_RELEASE);
         return 0; /* the first prep comes with the game's next frame */
     } else if (described && snap_set <= 1) {
+        if (pbz_direct_mode() && a->fn_after == (uint64_t)(uintptr_t)&after_apply) {
+            const uint64_t number = snap_count;
+            const uint32_t slot = (uint32_t)(number % SLOTS);
+            if (pbz_snapshot_ready(a, words, snap_set, slot) && snap_take()) {
+                const uint32_t vr = pbz_view_rect();
+                const uint32_t place = (uint32_t)(number % PREP_RING);
+                uint8_t *const t = prep_table(snap_set, place);
+                bind_game_image(t, S_PREP, 1, words);
+                bind_game_image(t, S_PREP, 2, words + 8);
+                flush(t, FSR3_TABLE_STEP);
+                copy(snap_words, words, sizeof words);
+                snap_w = pbz_w;
+                snap_h = pbz_h;
+                struct fsr3_block block = { 0 };
+                union { uint32_t u; float f; } sec = { a->fov_was };
+                block.t = (sec.f >= 0.5f && sec.f <= 1.0f) ? sec.f : 1.0f;
+                block.flags = (a->cut ? F_STALE | F_CUT : 0) | F_PBZ_POLAR | (pbz_mfsr_mode() ? F_PBZ_MFSR : 0u);
+                block.num_levels = OF_LEVELS, block.dir = gens_max, block.w = MW, block.h = MH;
+                block.seq = (uint32_t)(number + TAG_BASE - 1);
+                block.rw = vr >> 16;
+                block.rh = vr & 0xffffu;
+                block.pass = S_PREP;
+                copy(prep_block(snap_set, place), &block, sizeof block);
+                flush(prep_block(snap_set, place), sizeof block);
+                pbz_prep_pending = 1;
+                pbz_prep_set = snap_set;
+                pbz_prep_slot = slot;
+                pbz_prep_place = place;
+                pbz_prep_prev = ~0u;
+                snap_count_set = snap_set;
+                snap_count++;
+                g->snaps++;
+            }
+        }
         const uint64_t snaps = snap_count;
         fresh = snaps == snap_used + 1 && snap_count_set == snap_set;
         snap_used = snaps;
@@ -922,6 +911,8 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
     }
     const int first = !fresh || last_seq != seq - 1;
     const int active = !first && !cut && !hdr_pending(); /* his: no generated frame while the path may change */
+    if (pbz_prep_pending && active)
+        pbz_prep_prev = (slot + SLOTS - 1u) % SLOTS;
     const uint32_t gens = count;
     const float t0 = gens == 2 ? 1.0f / 3.0f : 0.5f, t1 = 2.0f / 3.0f;
     struct fsr3_block pc = { 0 };
@@ -969,13 +960,17 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
      * of this frame differs from FSR3 without it */
     masks.flags = 0, masks.motion = 0;
     mask_b.flags = 0;
+    if (pbz_direct_mode()) {
+        pc.flags &= ~(F_HUD | F_HUD_ALWAYS | F_HUD_EXTRA | F_SHADOW_HOLD | F_CAR_RELIGHT | F_CAR_ROAD);
+        pc.ui |= 8192u; /* UI_PBZ: keep PBZ alpha UI fallback even when 4K UI masks are off */
+    }
     const int layer = ui_fsr3_start();
     if (layer) {
         ui_frame(!active, 0, called, gens, 0, snap_w, snap_h, text_older(index), frame_b, 0, 0);
         add_ui();
         ui_mask_b_now(&mask_b);
         if (ui_masks_now(&masks)) {
-            pc.mask_b = masks.mask_b, pc.mask_a = masks.mask_a, pc.ui = masks.flags;
+            pc.mask_b = masks.mask_b, pc.mask_a = masks.mask_a, pc.ui |= masks.flags;
             pc.flags |= (masks.exact ? F_UI_EXACT : 0) | (masks.tint ? F_UI_TINT : 0);
         }
     }
@@ -1006,7 +1001,7 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
          * motion for the box it holds still (shaders/fsr3/uimotion.comp) and by POST's 10-bit pass for the box it
          * does not sharpen (post_hud_answer above). Without the check both took the Default panel's box for the
          * Large panel. Its other answers stay unread: the resolve's HUD rules are off (bit 2) */
-        const int hud_size = hud || layer;
+        const int hud_size = hud || (layer && !pbz_direct_mode());
         /* group 1: the scatter's targets cleared (his pass 11's bit 9), B's luma, the optical flow's keys cleared, the
          * HUD check's half 0 (its holds from the last votes, the votes cleared, the minimap and the compass) */
         pc.dir = gens, pc.w = MW, pc.h = MH;
@@ -1134,6 +1129,23 @@ int fsr3_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle
 int fsr3_emit(struct cb_head *cb)
 {
     const int groups = (NG_SW(&cfg, fsr3_cost) & COST_GROUPS) != 0;
+    /* PBZ: emit S_PREP right after stage_emit_begin's EOP barrier and before plan[0]'s OFF_FSR3 barrier,
+     * only when FSR3 is actually selected for this flip. */
+    if (pbz_prep_pending) {
+        const uint32_t set = pbz_prep_set, slot = pbz_prep_slot, place = pbz_prep_place, prev = pbz_prep_prev;
+        pbz_prep_pending = 0;
+        uint32_t words[NG_DISPATCH_MAX_WORDS];
+        struct ng_words w = { words, words + NG_DISPATCH_MAX_WORDS, 0 };
+        if (ng_emit_dispatch(&w, sh_of[S_PREP], code_at(S_PREP), (uint64_t)(uintptr_t)prep_table(set, place),
+                             ng_groups(MW, sh_of[S_PREP]->workgroup[0]), ng_groups(MH, sh_of[S_PREP]->workgroup[1])) != 0) {
+            fail(NG_FAIL_CMD_SPACE, -5);
+            return -1;
+        }
+        if (put(cb, words, (uint32_t)(w.at - words)) != 0)
+            return -1;
+        ui_note(cb->up, cb->down);
+        pbz_submitted(set, slot, prev);
+    }
     for (uint32_t i = 0; i < plan_count; i++) {
         uint32_t words[NG_BARRIER_WORDS + NG_DISPATCH_MAX_WORDS];
         struct ng_words w = { words, words + sizeof words / sizeof words[0], 0 };

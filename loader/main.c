@@ -56,7 +56,7 @@ uint64_t sceKernelGetTscFrequency(void);
 #define NG_SCREEN_MEASURE_WAIT_MS 120000 /* the longest a notification waits for the display measure once the waits after
                                           * the launch are over (screen_wait_end) */
 #define NG_MVFG_DIR "/data/ps5-fg" /* ps5-mvfg's folder: its lock files are read (loader/life.c), nothing else */
-#define NG_VERSION  "0.4.2"
+#define NG_VERSION  "0.4.3"
 #define NG_LAUNCH_WAIT_S 600u
 
 #ifdef NG_DEBUG_BUILD
@@ -539,6 +539,11 @@ static int write_status(const char *state, int code)
                           "pbz_extract=depth:%s motion:%s last_fmt=%u last_size=%ux%u\n",
                           dw < 9u ? why_s[dw] : "?", mw < 9u ? why_s[mw] : "?",
                           fmt, dim >> 16, dim & 0xffffu);
+            if (r.apply.pbz_direct)
+                n += snprintf(text + n, sizeof text - (size_t)n,
+                              "pbz_pins=active %u/32 peak %u last_ref_held %u overflow %u last_ref_events %u cas_retries %u\n",
+                              r.apply.pbz_pins_active, r.apply.pbz_pins_peak, r.apply.pbz_pins_last_ref,
+                              r.apply.pbz_pins_overflow, r.apply.pbz_pins_last_held, r.apply.pbz_pins_cas_retry);
         }
         /* scene changes (core/scene.c): frames of the game counted, and what their added frames became */
         n += snprintf(text + n, sizeof text - (size_t)n,

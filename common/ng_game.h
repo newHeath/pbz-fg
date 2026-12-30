@@ -87,6 +87,7 @@ struct ng_game {
         uint32_t cvar_rt_pool, cvar_rdg_transient;
         uint32_t cvar_maxfps, cvar_sync_interval, cvar_vsync; /* PBZ's UE5 frame-cap unlock (v0.3 pbz-unlock) */
         uint32_t cvar_ui_alpha_mask; /* r.Slate.UIAlphaMaskForFG: binary UI mask in backbuffer alpha */
+        uint32_t mfsr_slot, mfsr_orig, mfsr_motion_call; /* PS5 Pro PSSR (FSIE_MFSRUpscaler::AddPasses + VelocityBuffer) */
     } direct;
 
     /* The render size and the output changed while the game runs, through the game's own device reset, and the

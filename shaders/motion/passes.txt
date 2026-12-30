@@ -22,3 +22,4 @@ ui_motion0 uimotion.comp -DHALF=0
 ui_motion1 uimotion.comp -DHALF=1
 # with 10-bit display buffers (core/hdr.c)
 resolve_hdr resolve.comp -DNG_HDR=1
+resolve_hdr_lean resolve.comp -DNG_HDR=1 -DNG_PBZ_LEAN=1

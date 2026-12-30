@@ -121,7 +121,7 @@ int post_emit(struct cb_head *cb, uint32_t index)
      * in the table): the minimap is the Large one by the answer a generator gave in this flip, else the Default one */
     const struct ngs_binding *const b3 = sh != sharpen ? ng_shader_binding(sh, 3) : 0;
     if (b3) {
-        const uint32_t block[4] = { hud_flip == (uint32_t)g->flips && hud_large, 0, 0, 0 };
+        const uint32_t block[4] = { hud_flip == (uint32_t)g->flips && hud_large, (uint32_t)pbz_direct_mode(), 0, 0 };
         uint8_t *const table = (uint8_t *)(uintptr_t)t_sharpen;
         uint32_t entry[4];
         copy(gpu + ring_at(ring) + POST_BLOCK, block, sizeof block);

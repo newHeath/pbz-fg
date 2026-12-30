@@ -331,6 +331,13 @@ int text_older_marked(uint32_t index);
 /* scene.c: camera cuts and frames without new motion. What the added frames of a frame of the game are */
 enum { SCENE_WARP, SCENE_REAL, SCENE_MIX };
 void pbz_apply_extract(struct ng_apply *a); /* core/pbz.c: PBZ direct hook's T# descriptors at the flip */
+void pbz_retire(uint32_t done);
+void pbz_finish_flip(void);
+uint32_t pbz_view_rect(void);
+int pbz_mfsr_mode(void);                   /* core/pbz.c: current PBZ pair came from PS5 Pro PSSR (SIE_MFSR) */
+int pbz_set_available(uint32_t set);
+int pbz_snapshot_ready(const struct ng_apply *a, const uint32_t staged[16], uint32_t set, uint32_t slot);
+void pbz_submitted(uint32_t set, uint32_t slot, uint32_t prev_slot);
 int pbz_direct_mode(void);                 /* core/pbz.c: PBZ's direct hook is in use */
 void scene_flip(int showing); /* every flip core/show.c sees, first thing; showing: the stage shows NG's frames */
 void scene_start(void);       /* core/show.c: the stage starts in this flip; it is counted as one that showed */
@@ -357,8 +364,6 @@ void hdr_shader(const struct ngs_header *sdr, const struct ngs_header **sh, uint
 int motion_end(void);
 int motion_ready(const uint32_t *buffers, uint32_t count, uint32_t index, int idle);
 int motion_emit(struct cb_head *cb);
-int motion_flip_snapshot(struct cb_head *cb); /* PBZ: the pending snapshot into the game's DCB at the flip */
-int fsr3_flip_snapshot(struct cb_head *cb);   /* PBZ: the pending FSR3 prep into the game's DCB at the flip */
 int motion_holds(void);
 void motion_drop(void);
 

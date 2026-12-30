@@ -312,6 +312,8 @@ static uint32_t skipped_run, lost;
 /* the end of the stage, whatever the reason: the game's flip rate is as it was, nothing of NG is in flight */
 static void show_end(uint64_t handle, uint32_t how)
 {
+    if (pbz_direct_mode() && how != NG_COPY_STALLED)
+        pbz_retire(mix_base + g->show_flips); /* the stage has drained */
     pace_reset(); /* the pacer makes no flip of the stage that ends */
     motion_end();
     rate_back();
@@ -1535,6 +1537,8 @@ void show(uint64_t a, uint64_t handle, uint64_t index, uint64_t d, uint64_t e, u
     show_flip(a, handle, index, d, e, f, now);
     if (!display)
         return;
+    if (pbz_direct_mode())
+        pbz_finish_flip();
     full_run = flips_full ? full_run + 1 : 0, frame_no++;
     if (!pace_told)
         pace_reset();
@@ -1561,12 +1565,9 @@ static void show_flip(uint64_t a, uint64_t handle, uint64_t index, uint64_t d, u
     const uint32_t done = *(volatile uint32_t *)(gpu + OFF_DONE2);
     antilag_status();
     fx_flip(); /* the L3+R3 effect at a lower render (core/fx.c): at every flip, whatever the stage does */
-    /* PBZ: the generic after_apply has no render-thread context at its TSR call. Put the pending MOTION snapshot into
-     * the game's own DCB on the display flip, before motion_ready plans this frame, as the game's upscaler call would
-     * have had it put. The function itself checks that this is the PBZ direct hook and that a snapshot is pending. */
     if (handle == launch->handle) {
-        (void)motion_flip_snapshot(cb);
-        (void)fsr3_flip_snapshot(cb);
+        pbz_retire(done);
+        pbz_apply_extract((struct ng_apply *)((uint8_t *)g + NG_APPLY_OFFSET));
     }
     /* the game's upscaler calls of this frame, the cut byte, the field of view: counted at every flip while the stage
      * shows, before anything below can leave the flip out, whatever the generator (core/scene.c) */
@@ -1761,7 +1762,8 @@ static void show_flip(uint64_t a, uint64_t handle, uint64_t index, uint64_t d, u
     /* the time grid first (ps5-mvfg's order: his frame limit, then the display's back-pressure); its period from the
      * frames this stage added to the frame before (the mix adds one where MOTION adds two) */
     int placed = 0;
-    if (NG_SW(&cfg, pace_grid) && g->tsc_hz && grid_vblank) {
+    if (NG_SW(&cfg, pace_grid) && g->tsc_hz && grid_vblank &&
+        !(g->grid_vrr && show_mode != 0 && NG_SW(&cfg, vrr_pace) && pace_ready())) {
         const uint32_t flips = (g->added_per_frame ? g->added_per_frame : added) + 1;
         const uint64_t waited = g->grid_wait_ticks;
         if (g->grid_vrr) /* a screen with VRR: the period follows the game's own frame time */

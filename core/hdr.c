@@ -62,10 +62,11 @@
 #include "core.h"
 
 extern const uint8_t ng_motion_resolve[], ng_post_sharpen[];
-extern const uint8_t ng_motion_resolve_hdr[], ng_motion_resolve_hdr_end[], ng_post_sharpen_hdr[], ng_post_sharpen_hdr_end[],
-    ng_probe_overlay_hdr[], ng_probe_overlay_hdr_end[];
+extern const uint8_t ng_motion_resolve_hdr[], ng_motion_resolve_hdr_end[], ng_motion_resolve_hdr_lean[],
+    ng_motion_resolve_hdr_lean_end[], ng_post_sharpen_hdr[], ng_post_sharpen_hdr_end[], ng_probe_overlay_hdr[],
+    ng_probe_overlay_hdr_end[];
 
-enum { V_RESOLVE, V_SHARPEN, V_OVERLAY, V_COUNT };
+enum { V_RESOLVE, V_RESOLVE_LEAN, V_SHARPEN, V_OVERLAY, V_COUNT };
 #define SAMPLES   4096u /* pixels in one answer of the buffer test (ps5-mvfg's) */
 #define PER_FRAME 256u
 #define VOTES     3u    /* answers in a row that must agree before the path changes (and before the veto pauses) */
@@ -94,8 +95,10 @@ static void tables_write(void);
 
 static const struct ngs_header *variant(uint32_t v)
 {
-    return (const struct ngs_header *)(v == V_RESOLVE ? ng_motion_resolve_hdr : v == V_SHARPEN ? ng_post_sharpen_hdr
-                                                                                                : ng_probe_overlay_hdr);
+    return (const struct ngs_header *)(v == V_RESOLVE      ? ng_motion_resolve_hdr
+                                       : v == V_RESOLVE_LEAN ? ng_motion_resolve_hdr_lean
+                                       : v == V_SHARPEN    ? ng_post_sharpen_hdr
+                                                           : ng_probe_overlay_hdr);
 }
 
 /* The 10-bit variant of a shader shares its tables: every binding the variant has must sit where the 8-bit
@@ -131,9 +134,12 @@ static int usable(void)
     if (state)
         return state == 1;
     state = 2;
-    static const uint8_t *const files[V_COUNT] = { ng_motion_resolve_hdr, ng_post_sharpen_hdr, ng_probe_overlay_hdr };
-    static const uint8_t *const ends[V_COUNT] = { ng_motion_resolve_hdr_end, ng_post_sharpen_hdr_end, ng_probe_overlay_hdr_end };
-    static const uint8_t *const sdr[V_COUNT] = { ng_motion_resolve, ng_post_sharpen, ng_probe_overlay };
+    static const uint8_t *const files[V_COUNT] = { ng_motion_resolve_hdr, ng_motion_resolve_hdr_lean,
+                                                   ng_post_sharpen_hdr, ng_probe_overlay_hdr };
+    static const uint8_t *const ends[V_COUNT] = { ng_motion_resolve_hdr_end, ng_motion_resolve_hdr_lean_end,
+                                                  ng_post_sharpen_hdr_end, ng_probe_overlay_hdr_end };
+    static const uint8_t *const sdr[V_COUNT] = { ng_motion_resolve, ng_motion_resolve, ng_post_sharpen,
+                                                 ng_probe_overlay };
     if (!gpu || g->gpu_bytes < OFF_HDR_END)
         return 0; /* the GPU block is the small one: no room for the variants */
     uint32_t at = OFF_HDR_CODE;
@@ -428,7 +434,8 @@ void hdr_shader(const struct ngs_header *sdr, const struct ngs_header **sh, uint
 {
     if (!path)
         return;
-    const uint32_t v = sdr == (const struct ngs_header *)ng_motion_resolve ? V_RESOLVE
+    const uint32_t v = sdr == (const struct ngs_header *)ng_motion_resolve
+                           ? (pbz_direct_mode() && !pbz_mfsr_mode() && mode_run() != 0 ? V_RESOLVE_LEAN : V_RESOLVE)
                        : sdr == (const struct ngs_header *)ng_post_sharpen ? V_SHARPEN
                                                                             : V_COUNT;
     if (v == V_COUNT)

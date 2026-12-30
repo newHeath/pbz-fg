@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#include "pbz_motion.glsl"
 // NG port of ps5-mvfg's native/m3b3/fsr3/fi_mv_prep.comp (Sword), adapted from the AMD FidelityFX SDK.
 // SPDX-License-Identifier: MIT (the licence: shaders/fsr3/README.md). NG's changes: the block at binding 0 in
 // place of push constants (fsr3_block.glsl), every other binding one higher, combined samplers in place of
@@ -100,8 +101,14 @@ void prep(uvec2 o)
 {
     /* each 720p texel covers rw / 1280 render texels a side (2 at 1440p, 1.5 at 1080p, 1 at 720p): 2x2 taps inside */
     const vec2 kv = vec2(float(pc.rw) / float(MW), float(pc.rh) / float(MH));
-    const ivec2 hi = ivec2(pc.rw, pc.rh) - 1;
     const bool pbz = (pc.flags & 1073741824u) != 0u;
+    const bool pbz_mfsr = (pc.flags & 536870912u) != 0u;
+#ifndef FROM_SNAP
+    const ivec2 hi = (pbz ? clamp(ivec2(pc.rw, pc.rh), ivec2(1), min(textureSize(depth_tex, 0), textureSize(motion_tex, 0)))
+                          : ivec2(pc.rw, pc.rh)) - 1;
+#else
+    const ivec2 hi = ivec2(pc.rw, pc.rh) - 1;
+#endif
     float bestNear = -1.0;
     float worstNear = 1e9;
     vec2 bestMv = vec2(0.0);
@@ -113,11 +120,12 @@ void prep(uvec2 o)
         {
             ivec2 q = min(ivec2((vec2(o) + vec2(dx, dy) * 0.5 + 0.25) * kv), hi);
 #ifndef FROM_SNAP
-            float d = pbz ? (texelFetch(depth_tex, q, 0).x * 0.5) : READ_DEPTH(q);
+            float rawD = pbz ? texelFetch(depth_tex, q, 0).x : READ_DEPTH(q);
 #else
-            float d = READ_DEPTH(q);
+            float rawD = READ_DEPTH(q);
 #endif
-            if (bad_float(d) || d < 0.0 || d > 1.0)
+            float d = pbz ? (rawD * 0.5) : rawD;
+            if (bad_float(rawD) || rawD < 0.0 || rawD > 1.0)
             {
                 cellBad = true;
                 d = 0.0;
@@ -135,11 +143,16 @@ void prep(uvec2 o)
             }
             else
             {
-                if (pbz)
+                if (pbz_mfsr)
                 {
-                    float ang = (mv.y - 0.5) * 6.28318530718;
-                    float plen = (mv.x > 0.0 && mv.x < 300.0) ? (mv.x * 4.0) : 0.0;
-                    mv = vec2(-cos(ang), -sin(ang)) * plen;
+                    const bool ok = abs(mv.x) < 4.0 && abs(mv.y) < 4.0;
+                    cellBad = cellBad || !ok;
+                    mv = ok ? (mv * vec2(-1920.0, 1080.0)) : vec2(0.0);
+                }
+                else if (pbz)
+                {
+                    cellBad = cellBad || !pbz_valid(mv);
+                    mv = pbz_motion(mv) / (pc.t > 0.0 ? pc.t : 1.0);
                 }
                 float m2 = dot(mv, mv);
                 if (m2 > float(pc.rw) * float(pc.rw))

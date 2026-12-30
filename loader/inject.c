@@ -63,9 +63,9 @@ int64_t sceKernelGetDirectMemorySize(void);
 uint64_t sceKernelGetTscFrequency(void);
 
 extern const unsigned char ng_stub_bin[], ng_regstub_bin[], ng_applystub_bin[], ng_sizestub_bin[], ng_padstub_bin[], ng_core_img[];
-extern const unsigned char ng_pbzapplystub_bin[], ng_pbzcap_depth_bin[], ng_pbzcap_motion_bin[];
+extern const unsigned char ng_pbzapplystub_bin[], ng_pbzcap_depth_bin[], ng_pbzcap_motion_bin[], ng_pbzmfsrstub_bin[];
 extern const unsigned ng_stub_bin_len, ng_regstub_bin_len, ng_applystub_bin_len, ng_sizestub_bin_len, ng_padstub_bin_len, ng_core_img_len;
-extern const unsigned ng_pbzapplystub_bin_len, ng_pbzcap_depth_bin_len, ng_pbzcap_motion_bin_len;
+extern const unsigned ng_pbzapplystub_bin_len, ng_pbzcap_depth_bin_len, ng_pbzcap_motion_bin_len, ng_pbzmfsrstub_bin_len;
 
 #define APPLY_PIECE_MAX 0x800u /* the largest upscaler's piece (PBZ: apply blob, size blob, two capture blobs) */
 
@@ -87,11 +87,16 @@ static unsigned apply_cap_motion_off(const struct ng_game *game)
 {
     return (apply_cap_depth_off(game) + ng_pbzcap_depth_bin_len + 63u) & ~63u;
 }
+static unsigned apply_mfsr_off(const struct ng_game *game)
+{
+    return (apply_cap_motion_off(game) + ng_pbzcap_motion_bin_len + 63u) & ~63u;
+}
 static unsigned apply_piece_len(const struct ng_game *game)
 {
     unsigned n = ng_live_stub_offset(apply_blob_len(game)) + ng_sizestub_bin_len;
     if (game->direct.call)
-        n = apply_cap_motion_off(game) + ng_pbzcap_motion_bin_len;
+        n = game->direct.mfsr_slot ? apply_mfsr_off(game) + ng_pbzmfsrstub_bin_len
+                                   : apply_cap_motion_off(game) + ng_pbzcap_motion_bin_len;
     return n;
 }
 
@@ -1333,12 +1338,16 @@ look:
         /* find the game's GOT slots for the system video functions: SetFlipRate is the game's 60/120 selector in the
          * video output path; log its slot and the ConfigureOutput slot */
         const uint64_t set_rate = symbol(pid, video_libs, "sceVideoOutSetFlipRate", NULL);
+        uint64_t set_rate_slot = 0;
         const uint64_t lo = base + game->register_slot - 0x40000, hi = base + game->flip_slot + 0x40000;
         for (uint64_t a = lo; a < hi; a += 8) {
             uint64_t v = 0;
-            if (rd(pid, a, &v, 8) == 0 && (v == l.fn_configure_output || (set_rate && v == set_rate)))
+            if (rd(pid, a, &v, 8) == 0 && (v == l.fn_configure_output || (set_rate && v == set_rate))) {
+                if (set_rate && v == set_rate && !set_rate_slot)
+                    set_rate_slot = a;
                 ng_bb_nosync("launch: GOT at %#llx -> %#llx (%s)", (unsigned long long)a, (unsigned long long)v,
                              v == l.fn_configure_output ? "ConfigureOutput" : "SetFlipRate");
+            }
         }
         if (set_rate)
             ng_bb_nosync("launch: sceVideoOutSetFlipRate at %#llx", (unsigned long long)set_rate);
@@ -1378,6 +1387,42 @@ look:
             } else {
                 ng_bb_nosync("launch: no room for the 120 Hz cave after the padstub (cave %#llx, pad end %#llx)",
                              (unsigned long long)cave_at, (unsigned long long)(base + game->pad_hi));
+            }
+            /* In 120 Hz modes, block the game from re-applying a 60/30 Hz flip rate through its SetFlipRate GOT slot
+             * (UE5 Performance mode sets rate=1 on 120 Hz, which caps 2x FG to 30->60). NG calls fn_set_flip_rate
+             * directly so NG's own rate control and restore stay unaffected. */
+            if (set_rate && set_rate_slot && cave_at + 0x30 <= base + game->pad_hi) {
+                const uint64_t rcave_at = cave_at + 0x20;
+                uint8_t rcave[14] = { 0x31, 0xf6, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0 };
+                memcpy(rcave + 4, &set_rate, 8);
+                if (wr(pid, rcave_at, rcave, sizeof rcave) == 0 && wr(pid, set_rate_slot, &rcave_at, 8) == 0)
+                    ng_bb_nosync("launch: hooked SetFlipRate GOT at %#llx -> %#llx (force rate=0 in 120 Hz mode)",
+                                 (unsigned long long)set_rate_slot, (unsigned long long)rcave_at);
+                else
+                    ng_bb_nosync("launch: could not hook SetFlipRate GOT at %#llx", (unsigned long long)set_rate_slot);
+            }
+            /* PBZ native 120 Hz switch (FAgcViewport): in Performance/Quality mode PBZ skips its own
+             * sceVideoOutSetConfigureOptionsDefault + sceVideoOutConfigureOutput(handle, 15, &opt) path because
+             * desired_hz != 120. Force cl=1 (at +0x7b7e2d3) and nop jne set_60hz (at +0x7b7e310) when hz120 is on. */
+            if (game->direct.call) {
+                static const uint8_t was1[3] = { 0x0f, 0x94, 0xc1 }, now1[3] = { 0xb1, 0x01, 0x90 };
+                static const uint8_t was2[2] = { 0x75, 0x69 }, now2[2] = { 0x90, 0x90 };
+                static const uint8_t was3[6] = { 0x41, 0xbf, 0x01, 0x00, 0x00, 0x00 };
+                static const uint8_t now3[6] = { 0x41, 0xbf, 0x0f, 0x00, 0x00, 0x00 };
+                uint8_t cur1[3], cur2[2], cur3[6];
+                if (rd(pid, base + 0x7b7e2d3, cur1, 3) == 0 && rd(pid, base + 0x7b7e310, cur2, 2) == 0 &&
+                    (memcmp(cur1, was1, 3) == 0 || memcmp(cur1, now1, 3) == 0) &&
+                    (memcmp(cur2, was2, 2) == 0 || memcmp(cur2, now2, 2) == 0) &&
+                    wr(pid, base + 0x7b7e2d3, now1, 3) == 0 && wr(pid, base + 0x7b7e310, now2, 2) == 0)
+                    ng_bb_nosync("launch: patched PBZ native 120 Hz switch (+0x7b7e2d3, +0x7b7e310)");
+                else
+                    ng_bb_nosync("launch: PBZ native 120 Hz switch bytes did not match; skipped");
+                if (rd(pid, base + 0x7b88896, cur3, 6) == 0 &&
+                    (memcmp(cur3, was3, 6) == 0 || memcmp(cur3, now3, 6) == 0) &&
+                    wr(pid, base + 0x7b88896, now3, 6) == 0)
+                    ng_bb_nosync("launch: patched PBZ Set120HzOutput (+0x7b88896: mode 1 -> 15)");
+                else
+                    ng_bb_nosync("launch: PBZ Set120HzOutput bytes did not match; skipped");
             }
         }
     }
@@ -1666,11 +1711,12 @@ struct hooks {
     uint64_t pad_slot, pad_original;     /* in: the controller read's slot, checked (0 = none) */
     uint64_t apply_slot, apply_original; /* out */
     /* the direct upscaler's code patches (ng_game.direct): what the game held, for the end */
-    int apply_direct;
-    uint8_t apply_call_was[5], apply_depth_was[5], apply_motion_was[5], apply_branch_was[2];
-    uint64_t apply_cvar_shadow[8];
-    uint32_t apply_cvar_was[8][2];
-    int apply_cvar_on[8];
+    int apply_direct, apply_mfsr_on;
+    uint8_t apply_call_was[5], apply_depth_was[5], apply_motion_was[5], apply_branch_was[2], apply_mfsr_motion_was[5];
+    uint64_t apply_cvar_shadow[11];
+    uint32_t apply_cvar_was[11][2];
+    int apply_cvar_on[11];
+    int32_t run_mode;
     int apply_transient_on;         /* r.RDG.TransientAllocator direct int, if written */
     uint32_t apply_transient_was;
     struct ng_place_hold taken;          /* NG's bytes at apply_stub_at (held early, or the blobs): the end clears them */
@@ -1680,12 +1726,14 @@ struct hooks {
  * two CreateTexture capture blobs. The placeholders of every blob are patched with the block addresses. 1 = every
  * required placeholder was found once. */
 static int apply_piece_build(const struct ng_game *game, uint64_t block_at, uint64_t live_at, uint64_t create_at,
-                             uint8_t *blob, size_t cap, unsigned *size_off, unsigned *depth_off, unsigned *motion_off)
+                             uint64_t mfsr_orig_at, uint8_t *blob, size_t cap, unsigned *size_off, unsigned *depth_off,
+                             unsigned *motion_off, unsigned *mfsr_off)
 {
     const unsigned len = apply_piece_len(game);
     const unsigned ab_len = apply_blob_len(game);
     const uint64_t mark = NG_APPLYSTUB_PLACEHOLDER, size_mark = NG_SIZESTUB_PLACEHOLDER,
-                     cap_mark = NG_PBZCAP_PLACEHOLDER, create_mark = NG_PBZCAP_CREATE_PLACEHOLDER;
+                     cap_mark = NG_PBZCAP_PLACEHOLDER, create_mark = NG_PBZCAP_CREATE_PLACEHOLDER,
+                     mfsr_mark = NG_PBZMFSR_PLACEHOLDER, mfsr_orig_mark = NG_PBZMFSR_ORIG_PLACEHOLDER;
     int marks = 0, size_marks = 0;
     if (len > cap)
         return 0;
@@ -1703,7 +1751,7 @@ static int apply_piece_build(const struct ng_game *game, uint64_t block_at, uint
             memcpy(blob + *size_off + i, &live_at, 8);
             size_marks++;
         }
-    *depth_off = *motion_off = 0;
+    *depth_off = *motion_off = *mfsr_off = 0;
     if (game->direct.call) {
         *depth_off = apply_cap_depth_off(game);
         *motion_off = apply_cap_motion_off(game);
@@ -1730,6 +1778,22 @@ static int apply_piece_build(const struct ng_game *game, uint64_t block_at, uint
         }
         if (dm != 1 || mm != 1 || dc != 1 || mc != 1)
             return 0;
+        if (game->direct.mfsr_slot) {
+            *mfsr_off = apply_mfsr_off(game);
+            memcpy(blob + *mfsr_off, ng_pbzmfsrstub_bin, ng_pbzmfsrstub_bin_len);
+            int fb = 0, fo = 0;
+            for (unsigned i = 0; i + 8 <= ng_pbzmfsrstub_bin_len; i++) {
+                if (!memcmp(blob + *mfsr_off + i, &mfsr_mark, 8)) {
+                    memcpy(blob + *mfsr_off + i, &block_at, 8);
+                    fb++;
+                } else if (!memcmp(blob + *mfsr_off + i, &mfsr_orig_mark, 8)) {
+                    memcpy(blob + *mfsr_off + i, &mfsr_orig_at, 8);
+                    fo++;
+                }
+            }
+            if (fb != 1 || fo != 1)
+                return 0;
+        }
     }
     return marks == 1 && size_marks == 1;
 }
@@ -1749,6 +1813,104 @@ static int cvar_set(pid_t pid, uint64_t object, uint32_t bits, uint64_t *shadow_
     if (wr(pid, shadow, &bits, 4) != 0 || wr(pid, shadow + 4, &bits, 4) != 0)
         return -1;
     return 1;
+}
+
+/* Keep base-PS5 PBZ 60->120 (mode_live == 3 only; 30->60, 40->120 and PS5 Pro untouched) GPU budget & safe
+ * TAutoConsoleVariable tuning. Saves originals on first write, restores when leaving mode_live == 3, and publishes
+ * the active SecondaryScreenPercentage scale in ng_apply.fov_was so motion shaders match GetSecondaryViewRectSize(). */
+static void pbz_drs_tick(pid_t pid, uint64_t base, uint64_t apply_at, int want_cuts)
+{
+    static pid_t last_pid;
+    static uint32_t last_seen[8], orig[8];
+    static uint8_t orig_ok[8];
+    static int have_seen, applied_now;
+    static uint32_t last_fov_bits = ~0u;
+    if (pid != last_pid) {
+        last_pid = pid;
+        have_seen = 0;
+        applied_now = 0;
+        last_fov_bits = ~0u;
+        memset(orig_ok, 0, sizeof orig_ok);
+    }
+    /* All TAutoConsoleVariable heap-shadow *(obj+0x10) offsets:
+     * 0: r.DynamicRes.FrameTimeBudget (float -> 13.5)
+     * 1: r.SecondaryScreenPercentage.GameViewport (float -> 70.0)
+     * 2: r.HairStrands.Shadow.CastShadowWhenNonVisible (int -> 0)
+     * 3: r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor (int -> 4)
+     * 4: r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal (int -> 0)
+     * 5: r.Lumen.ScreenProbeGather.Temporal.MaxRayDirections (int -> 4)
+     * 6: r.Nanite.ShadowRaster.PixelsPerEdgeScaling (float -> 150.0)
+     * 7: r.SeparateTranslucencyScreenPercentage (float -> 85.0) */
+    static const uint32_t objs[8] = {
+        0xbe3e840u, 0xbe43ff0u, 0xbd4a790u,
+        0xbd7cd50u, 0xbd7cd80u, 0xbd7aac8u,
+        0xbd932e0u, 0xbde6930u
+    };
+    static const uint32_t want[8] = {
+        0x41580000u, /* 13.5f */
+        0x428c0000u, /* 70.0f (2688x1512 TSR, ~1796x1014 internal) */
+        0u,          /* HairStrands.Shadow.CastShadowWhenNonVisible = 0 */
+        4u,          /* SRAO DownsampleFactor = 4 */
+        0u,          /* SRAO BentNormal = 0 */
+        4u,          /* MaxRayDirections = 4 */
+        0x43160000u, /* 150.0f Nanite.ShadowRaster.PixelsPerEdgeScaling */
+        0x42aa0000u  /* 85.0f SeparateTranslucencyScreenPercentage */
+    };
+    if (!want_cuts) {
+        if (applied_now) {
+            uint32_t restored = 0;
+            for (int i = 0; i < 8; i++) {
+                uint64_t sh = 0;
+                if (orig_ok[i] && rd(pid, base + objs[i] + 0x10, &sh, 8) == 0 && sh &&
+                    wr(pid, sh, &orig[i], 4) == 0 && wr(pid, sh + 4, &orig[i], 4) == 0)
+                    restored |= (1u << i);
+            }
+            ng_bb("pbz-120: restored original CVars (mask=0x%x)", restored);
+            applied_now = 0;
+            have_seen = 0;
+        }
+        if (last_fov_bits != 0u) {
+            const uint32_t zero = 0u;
+            if (wr(pid, apply_at + offsetof(struct ng_apply, fov_was), &zero, 4) == 0)
+                last_fov_bits = 0u;
+        }
+        return;
+    }
+    uint64_t sh[8] = { 0 };
+    uint32_t cur[8] = { 0 };
+    for (int i = 0; i < 8; i++) {
+        uint32_t pair[2] = { 0, 0 };
+        if (rd(pid, base + objs[i] + 0x10, &sh[i], 8) == 0 && sh[i] && rd(pid, sh[i], pair, sizeof pair) == 0) {
+            cur[i] = pair[0];
+            if (!orig_ok[i]) {
+                orig[i] = pair[0];
+                orig_ok[i] = 1;
+            }
+        }
+    }
+    uint32_t reapplied = 0;
+    for (int i = 0; i < 8; i++) {
+        if (sh[i] && cur[i] != want[i] && wr(pid, sh[i], &want[i], 4) == 0 && wr(pid, sh[i] + 4, &want[i], 4) == 0) {
+            cur[i] = want[i];
+            reapplied |= (1u << i);
+            applied_now = 1;
+        }
+    }
+    const uint32_t sec_bits = (sh[1] && cur[1] == want[1]) ? 0x3f333333u : 0u; /* 0.70f when SSP=70% active */
+    if (sec_bits != last_fov_bits &&
+        wr(pid, apply_at + offsetof(struct ng_apply, fov_was), &sec_bits, 4) == 0)
+        last_fov_bits = sec_bits;
+    if (!have_seen || reapplied || memcmp(cur, last_seen, sizeof cur) != 0) {
+        float b = 0, sec = 0, nsh = 0, stp = 0;
+        memcpy(&b, &cur[0], 4);
+        memcpy(&sec, &cur[1], 4);
+        memcpy(&nsh, &cur[6], 4);
+        memcpy(&stp, &cur[7], 4);
+        ng_bb("pbz-120 (re=0x%x): Bud=%.2f Sec=%.1f HairSh=%u | SRAO=%u/%u MR=%u NanSh=%.0f SepTr=%.0f",
+              reapplied, b, sec, cur[2], cur[3], cur[4], cur[5], nsh, stp);
+        memcpy(last_seen, cur, sizeof cur);
+        have_seen = 1;
+    }
 }
 
 /* the upscaler's direct call: patch the call, the two CreateTexture calls, the motion-blur branch and the CVars */
@@ -1781,9 +1943,10 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         return 0;
     }
     uint8_t blob[APPLY_PIECE_MAX];
-    unsigned size_off = 0, depth_off = 0, motion_off = 0;
-    if (!apply_piece_build(game, h->apply_at, h->shared_at + NG_LIVE_OFFSET, create, blob, sizeof blob, &size_off,
-                           &depth_off, &motion_off)) {
+    unsigned size_off = 0, depth_off = 0, motion_off = 0, mfsr_off = 0;
+    const uint64_t mfsr_orig = game->direct.mfsr_orig ? h->base + game->direct.mfsr_orig : 0;
+    if (!apply_piece_build(game, h->apply_at, h->shared_at + NG_LIVE_OFFSET, create, mfsr_orig, blob, sizeof blob,
+                           &size_off, &depth_off, &motion_off, &mfsr_off)) {
         ng_bb_nosync("probe: PBZ direct: the apply piece's placeholders did not match");
         return 0;
     }
@@ -1791,6 +1954,7 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
     memset(&a, 0, sizeof a);
     a.magic = NG_APPLY_MAGIC;
     a.fn_original = call_original;
+    a.pbz_direct = 1;
     if (wr(pid, h->apply_at, &a, sizeof a) != 0)
         return 0;
     h->taken.piece = apply_piece_len(game);
@@ -1849,13 +2013,20 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
         }
         return 0;
     }
-    const uint32_t cvar_value[8] = { 0u, 0u, 0xbf800000u, 3500u, 0u, 1u, 1u, 1u }; /* async 0, MB amount 0, MB max -1, RT pool 3500 (skipped), t.MaxFPS 0, rhi.SyncInterval 1, r.VSync 1, r.Slate.UIAlphaMaskForFG 1 */
-    const uint32_t cvar_object[8] = { game->direct.cvar_tsr_async, game->direct.cvar_mb_amount,
-                                      game->direct.cvar_mb_max, 0u /* r.RenderTargetPoolMin left at stock to avoid FrameBuffer OOM */,
-                                      game->direct.cvar_maxfps, game->direct.cvar_sync_interval,
-                                      game->direct.cvar_vsync, game->direct.cvar_ui_alpha_mask };
+    const uint32_t cvar_value[11] = {
+        0u, 0u, 0xbf800000u, 3500u, 0u, 1u, 1u, 1u,
+        0u, 0u, 0u,
+    };
+    const uint32_t cvar_object[11] = {
+        0u /* r.TSR.AsyncCompute left at stock (2) for RDNA2 async compute overlap */,
+        game->direct.cvar_mb_amount,
+        game->direct.cvar_mb_max, 0u /* r.RenderTargetPoolMin left at stock to avoid FrameBuffer OOM */,
+        game->direct.cvar_maxfps, game->direct.cvar_sync_interval,
+        game->direct.cvar_vsync, game->direct.cvar_ui_alpha_mask,
+        0u, 0u, 0u,
+    };
     const int force_no_transient = access("/data/ps5-fg-ng/pbz-no-transient", F_OK) == 0;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 11; i++) {
         h->apply_cvar_on[i] = -1;
         if (!no_cvars && cvar_object[i])
             h->apply_cvar_on[i] = cvar_set(pid, h->base + cvar_object[i], cvar_value[i], &h->apply_cvar_shadow[i],
@@ -1889,6 +2060,35 @@ static int pbz_direct_hook(struct ng_inject_result *r, struct hooks *h)
     if (game->direct.branch_at)
         memcpy(h->apply_branch_was, branch_was, 2);
     h->apply_direct = 1;
+    h->apply_mfsr_on = 0;
+    if (game->direct.mfsr_slot && game->direct.mfsr_orig && game->direct.mfsr_motion_call && mfsr_off) {
+        const uint64_t mfsr_slot = h->base + game->direct.mfsr_slot;
+        const uint64_t mfsr_motion_site = h->base + game->direct.mfsr_motion_call;
+        uint64_t slot_was = 0;
+        uint8_t mfsr_motion_was[5];
+        if (rd(pid, mfsr_slot, &slot_was, 8) == 0 && slot_was == mfsr_orig &&
+            call_is(pid, mfsr_motion_site, create, mfsr_motion_was)) {
+            const uint64_t stub_ptr = h->apply_stub_at + mfsr_off;
+            uint8_t mfsr_now[5];
+            call_enc(mfsr_motion_site, h->apply_stub_at + motion_off, mfsr_now);
+            if (wr(pid, mfsr_motion_site, mfsr_now, 5) == 0) {
+                if (wr(pid, mfsr_slot, &stub_ptr, 8) == 0) {
+                    memcpy(h->apply_mfsr_motion_was, mfsr_motion_was, 5);
+                    h->apply_mfsr_on = 1;
+                    ng_bb_nosync("probe: PBZ PSSR (SIE_MFSR) hooked at vtable %#llx (stub %#llx, velocity %#llx)",
+                                 (unsigned long long)mfsr_slot, (unsigned long long)stub_ptr,
+                                 (unsigned long long)mfsr_motion_site);
+                } else {
+                    (void)wr(pid, mfsr_motion_site, mfsr_motion_was, 5);
+                    ng_bb_nosync("probe: PBZ PSSR vtable write failed at %#llx (TSR hook still active)",
+                                 (unsigned long long)mfsr_slot);
+                }
+            }
+        } else {
+            ng_bb_nosync("probe: PBZ PSSR sites did not match (slot %#llx=%#llx want %#llx)",
+                         (unsigned long long)mfsr_slot, (unsigned long long)slot_was, (unsigned long long)mfsr_orig);
+        }
+    }
     h->apply_slot = call_site;
     h->apply_original = call_original;
     r->apply_hooked = 1;
@@ -1928,6 +2128,22 @@ static int pbz_direct_unhook(pid_t pid, struct hooks *h)
     if (call_unhook(pid, h->base + game->direct.motion_call, h->apply_stub_at + apply_cap_motion_off(game),
                     h->apply_motion_was) != 0)
         ok = 0;
+    if (h->apply_mfsr_on && game->direct.mfsr_slot) {
+        const uint64_t mfsr_slot = h->base + game->direct.mfsr_slot;
+        const uint64_t mfsr_orig = h->base + game->direct.mfsr_orig;
+        const uint64_t stub_ptr = h->apply_stub_at + apply_mfsr_off(game);
+        uint64_t cur_slot = 0;
+        if (rd(pid, mfsr_slot, &cur_slot, 8) != 0)
+            ok = 0;
+        else if (cur_slot == stub_ptr) {
+            if (wr(pid, mfsr_slot, &mfsr_orig, 8) != 0)
+                ok = 0;
+        } else if (cur_slot != mfsr_orig)
+            ok = 0;
+        if (call_unhook(pid, h->base + game->direct.mfsr_motion_call, h->apply_stub_at + apply_cap_motion_off(game),
+                        h->apply_mfsr_motion_was) != 0)
+            ok = 0;
+    }
     if (game->direct.branch_at) {
         uint8_t now[2];
         if (rd(pid, h->base + game->direct.branch_at, now, 2) != 0)
@@ -1938,7 +2154,7 @@ static int pbz_direct_unhook(pid_t pid, struct hooks *h)
         } else if (memcmp(now, h->apply_branch_was, 2) != 0)
             ok = 0;
     }
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 11; i++)
         if (h->apply_cvar_on[i] > 0 && h->apply_cvar_shadow[i]) {
             (void)wr(pid, h->apply_cvar_shadow[i], &h->apply_cvar_was[i][0], 4);
             (void)wr(pid, h->apply_cvar_shadow[i] + 4, &h->apply_cvar_was[i][1], 4);
@@ -1961,10 +2177,10 @@ static void hooks_in(struct ng_inject_result *r, struct hooks *h)
             r->ui_on = ng_ui_begin(game, pid, h->shared_at + NG_UI_OFFSET, wr);
     } else if (r->upscaler_which >= 0 && apply_piece_len(game) <= APPLY_PIECE_MAX) {
         uint8_t blob[APPLY_PIECE_MAX];
-        unsigned size_off = 0, depth_off = 0, motion_off = 0;
+        unsigned size_off = 0, depth_off = 0, motion_off = 0, mfsr_off = 0;
         const uint64_t live_at = h->shared_at + NG_LIVE_OFFSET;
-        const int built = apply_piece_build(game, h->apply_at, live_at, 0, blob, sizeof blob, &size_off, &depth_off,
-                                            &motion_off);
+        const int built = apply_piece_build(game, h->apply_at, live_at, 0, 0, blob, sizeof blob, &size_off, &depth_off,
+                                            &motion_off, &mfsr_off);
         h->apply_slot = h->base + r->upscaler_table + 8ull * game->upscaler_slot;
         h->apply_original = h->base + r->upscaler_apply;
         struct ng_apply a;
@@ -2422,6 +2638,7 @@ int ng_inject_probe(struct ng_inject_result *r, const char *image_path, struct n
         .game = game, .pid = pid, .base = base, .shared_at = shared_at, .apply_at = apply_at,
         .apply_stub_at = apply_stub_at, .pad_at = pad_at, .pad_stub_at = pad_stub_at, .live = &live,
         .pad_slot = pad_room ? pad_slot : 0, .pad_original = pad_original,
+        .run_mode = run_mode,
         .taken = { apply_stub_at, 0, pad_blob_at(game), 0, 0, 0 },
     };
     if (apply_planned) /* the launch's hold there: the end clears what of it no blob took (loader/place.h) */
@@ -2620,6 +2837,11 @@ int ng_inject_probe(struct ng_inject_result *r, const char *image_path, struct n
                 rd(pid, pad_at, &r->pad, sizeof r->pad);
             if (r->apply_hooked)
                 ng_live_tick(game, &live, cfg, apply_at, &r->apply); /* the live render, LOD bias, heat haze */
+            if (r->apply_hooked && game->direct.call) {
+                const int want_cuts = r->shared.mode_live == 3 &&
+                                      ng_patch_model((long long)s.direct_end) == NG_MODEL_BASE;
+                pbz_drs_tick(pid, base, apply_at, want_cuts);
+            }
             { /* the game's own count of its GPU memory, for a report (loader/budget.h): read only, by its own reader
                * (its own counts, game_access_budget=; a failed read is no black box line and ends nothing) */
                 char said[400];
